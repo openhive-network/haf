@@ -326,6 +326,31 @@ check_context_view_horizon_mode_removed() {
     fi
 }
 
+count_account_operations_reorder_tables() {
+    exec_sql "SELECT count(*) FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\\_operations\\_reorder\\_%'"
+}
+
+# Leaves the post-replay restore of hafd.account_operations stopped in its reorder, as hived does when it
+# stops there: in $1 'staging', with heap pages left to stage; 'sorting', with ranges left to sort; or
+# 'pending', sorted and awaiting its copy-back.
+interrupt_account_operations_reorder() {
+    exec_sql "SELECT hive.disable_fk_of_irreversible();
+              SELECT hive.disable_indexes_of_irreversible();
+              INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
+              SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 20000 ) i;
+              SELECT hive.prepare_account_operations_reorder( 48 );" > /dev/null
+    if [ "$1" = staging ]; then
+        exec_sql "SELECT hive.do_account_operations_reorder_step( 'stage' )" > /dev/null
+        return
+    fi
+    exec_sql "CALL hive.proc_do_account_operations_reorder_steps( 'stage' )"
+    if [ "$1" = sorting ]; then
+        exec_sql "SELECT hive.do_account_operations_reorder_step( 'sort' )" > /dev/null
+        return
+    fi
+    exec_sql "CALL hive.proc_do_account_operations_reorder_steps( 'sort' )"
+}
+
 deployed_version() {
     exec_sql "SELECT extversion FROM pg_extension WHERE extname = 'hive_fork_manager'"
 }
@@ -921,5 +946,24 @@ current_definition=$(exec_sql "SELECT pg_get_viewdef('shape_app.operations_view_
 exec_sql "SELECT hive.create_operations_view_extended('shape_ctx')" > /dev/null
 [ "$(exec_sql "SELECT pg_get_viewdef('shape_app.operations_view_extended'::regclass)")" = "$current_definition" ] \
     || { echo "TEST FAILED: shape_app.operations_view_extended does not have the definition hive.create_operations_view_extended generates"; exit 63; }
+
+for reorder_step in staging sorting pending; do
+    printf "\nTEST: Start HAF on a database whose restore of hafd.account_operations stopped its reorder at %s. The update should drop the reorder's tables, and the restore then reorder the table again and build its indexes.\n" "$reorder_step"
+    prepare_database
+    interrupt_account_operations_reorder "$reorder_step"
+    [ "$(exec_sql "SELECT hive.account_operations_copyback_state() IS NOT DISTINCT FROM NULLIF('$reorder_step', 'staging')")" = "t" ] \
+        || { echo "TEST FAILED: could not stop the reorder of hafd.account_operations at $reorder_step"; exit 83; }
+    update_database
+    [ "$(count_account_operations_reorder_tables)" = "0" ] \
+        || { echo "TEST FAILED: the update left the tables of the reorder interrupted at $reorder_step"; exit 84; }
+    exec_sql "CALL hive.proc_restore_indexes('hafd.account_operations');"
+    [ "$(exec_sql "SELECT count(*) FROM hafd.indexes_constraints WHERE table_name = 'hafd.account_operations' AND is_foreign_key = FALSE AND status <> 'created'")" = "0" ] \
+        && [ "$(exec_sql "SELECT bool_and(indisvalid) AND count(*) > 0 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass")" = "t" ] \
+        || { echo "TEST FAILED: the restore did not build the indexes of hafd.account_operations after the reorder interrupted at $reorder_step"; exit 85; }
+    [ "$(exec_sql "SELECT count(*) FROM hafd.account_operations")" = "20000" ] \
+        || { echo "TEST FAILED: hafd.account_operations lost rows after the reorder interrupted at $reorder_step"; exit 86; }
+    [ "$(count_account_operations_reorder_tables)" = "0" ] \
+        || { echo "TEST FAILED: the restore left the reorder's tables after the reorder interrupted at $reorder_step"; exit 87; }
+done
 
 echo "Succeeded"

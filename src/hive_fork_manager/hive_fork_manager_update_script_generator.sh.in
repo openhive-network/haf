@@ -327,6 +327,39 @@ run_hafd_ddl() {
   db_sql "BEGIN; ${disable} $1; ${enable} COMMIT;"
 }
 
+# The work tables of a reorder of hafd.account_operations that hived's post-replay index restore left when
+# it stopped (hive.proc_restore_indexes), which are no part of the schema verify_table_schema checks. The
+# restore stages the table again on its next start; the table itself is intact, as the copy-back that
+# replaces its rows commits in one transaction. Kept while a restore runs, which holds its advisory lock.
+drop_interrupted_account_operations_reorder() {
+  run_hafd_ddl "
+DO \$\$
+DECLARE
+    -- hive.index_restore_lock_key( 'hafd.account_operations' ), which the deployed version may lack
+    __lock_key BIGINT := hashtextextended( 'hive.proc_restore_indexes hafd.account_operations', 0 );
+    __table TEXT;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+          AND database = ( SELECT oid FROM pg_database WHERE datname = current_database() )
+          AND classid::BIGINT = ( __lock_key >> 32 ) & 4294967295 AND objid::BIGINT = __lock_key & 4294967295
+    ) THEN
+        RETURN;
+    END IF;
+    FOR __table IN
+        SELECT relname FROM pg_class
+        WHERE relnamespace = 'hafd'::regnamespace AND relkind IN ( 'r', 'p' ) AND NOT relispartition
+          AND relname LIKE 'account\_operations\_reorder\_%'
+        ORDER BY relname
+    LOOP
+        RAISE NOTICE 'Dropping hafd.% left by an interrupted reorder of hafd.account_operations', __table;
+        EXECUTE format( 'DROP TABLE hafd.%I', __table );
+    END LOOP;
+END \$\$
+"
+}
+
 # hive_account_operations_uq1 gained INCLUDE (op_type_id). The unique key is unchanged, so no replay is
 # needed: the new index is built concurrently next to the old one and swapped in under the same constraint
 # name. On mainnet the index takes about 266 GB and about 12.5 minutes to build with hived stopped (longer
@@ -586,6 +619,8 @@ BEGIN
     -- so the schema hash mismatch reported by verify_table_schema forces one.
 END \$\$
 "
+
+drop_interrupted_account_operations_reorder
 
 verify_table_schema
 

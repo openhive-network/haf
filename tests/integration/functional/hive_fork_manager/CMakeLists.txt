@@ -151,6 +151,7 @@ ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_concurrent_interrupted_t
  ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_copyback_interrupted_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_copyback_overlap_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_copyback_overlap_interrupted_test.sql )
+ ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_copyback_idle_timeout_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/index_builds_beside_account_operations_reorder_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/missing_index_builds_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/account_operations_uq1_includes_op_type_test.sql )
