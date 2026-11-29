@@ -237,7 +237,9 @@ fc::microseconds wait_until_account_operations_range_sorted(PGconn* source, cons
 // transaction (hive.start_account_operations_copyback): COPY FREEZE needs to be a top-level statement in the
 // transaction that truncated the table, which a PL/pgSQL procedure cannot run. The rows are read on a second
 // connection. It starts once the heap is staged and streams each range as soon as it is sorted, until
-// sort_ended, set once the sort returns or fails. A failure rolls the copy-back back, leaving the table as it was before.
+// sort_ended, set once the sort returns or fails; hive.start_account_operations_copyback lifts the session's
+// timeouts, idle-in-transaction's included, for the transaction idle while it waits for the sort. A failure
+// rolls the copy-back back, leaving the table as it was before.
 void copy_back_account_operations(const std::string& db_url, const std::atomic<bool>& sort_ended)
 {
   const auto start_time = fc::time_point::now();

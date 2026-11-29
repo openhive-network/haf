@@ -984,11 +984,20 @@ LANGUAGE plpgsql STABLE
 -- of a range overlaps the sort of the later ones. For COPY FREEZE, it must be called by a top-level SELECT,
 -- with no cursor open. Fails when the table has an index, which COPY would maintain row by row and which is
 -- to be built after the copy-back, or when no reorder awaits its copy-back (hive.account_operations_copyback_state).
+-- Lifts the caller's idle-in-transaction, transaction, statement and lock timeouts until its transaction ends:
+-- the transaction stays idle while it waits for the sort, which takes far longer than they are usually set to.
 CREATE OR REPLACE FUNCTION hive.start_account_operations_copyback()
 RETURNS SETOF TEXT
 AS
 $function$
 BEGIN
+  PERFORM set_config( 'idle_in_transaction_session_timeout', '0', TRUE );
+  PERFORM set_config( 'statement_timeout', '0', TRUE );
+  PERFORM set_config( 'lock_timeout', '0', TRUE );
+  -- PostgreSQL 17 and later
+  IF current_setting( 'transaction_timeout', TRUE ) IS NOT NULL THEN
+    PERFORM set_config( 'transaction_timeout', '0', TRUE );
+  END IF;
   IF EXISTS( SELECT 1 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass ) THEN
     RAISE EXCEPTION 'hafd.account_operations has indexes, its copy-back must run before they are built';
   END IF;
