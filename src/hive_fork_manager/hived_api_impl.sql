@@ -822,9 +822,6 @@ LANGUAGE plpgsql VOLATILE
 -- of its own; 'sort' steps are claimed only once every 'stage' step is done, in account_id order, in which
 -- the copy-back streams them. _kind, when given, limits the claim to steps of that kind. Returns FALSE when
 -- there is no step to claim: no reorder runs, or each of its steps (of _kind) is done or being done.
--- Only the first range is sorted with parallel workers, for the copy-back that waits for it: the leader of a
--- parallel sort merges and writes every row while its workers wait on it, so the sessions sorting the later
--- ranges side by side use the cores better.
 CREATE OR REPLACE FUNCTION hive.do_account_operations_reorder_step( in _kind TEXT DEFAULT NULL )
 RETURNS BOOLEAN
 AS
@@ -856,9 +853,6 @@ BEGIN
       USING format( '(%s,0)', __arg )::TID, format( '(%s,0)', __arg + __pages )::TID;
     GET DIAGNOSTICS __rows = ROW_COUNT;
   ELSE
-    IF __arg > 0 THEN
-      PERFORM set_config( 'max_parallel_workers_per_gather', '0', TRUE );
-    END IF;
     EXECUTE format( 'CREATE UNLOGGED TABLE hafd.%I AS SELECT * FROM hafd.%I ORDER BY account_id, account_op_seq_no'
       , 'account_operations_reorder_sorted_' || __arg, 'account_operations_reorder_part_' || __arg );
     GET DIAGNOSTICS __rows = ROW_COUNT;
@@ -1458,9 +1452,9 @@ LANGUAGE plpgsql STABLE
 -- How many partial index builds of a table other than hafd.account_operations hive.restore_next_index runs
 -- at once beside those of hive.index_builds_beside_account_operations_reorder, across the table's restore and
 -- its helpers, while hive.is_account_operations_copyback_running: the custom setting
--- hive.index_builds_beside_account_operations_copyback, 2 when unset; 0 adds none. The copy-back is one
--- stream, which leaves the host's cores idle; a partial build sorts only the rows its predicate selects, so
--- it is short beside the table's full builds, which the copy-back still runs one at a time beside.
+-- hive.index_builds_beside_account_operations_copyback, 0 when unset, which adds none. The copy-back is one
+-- COPY FREEZE stream that bounds the post-replay restore, and builds beside it read the disks it writes to:
+-- two partial hafd.operations builds beside it made it a fifth slower, so they wait for it by default.
 -- Their sessions read the setting, so it is set for the database or role, not for hived's session.
 CREATE OR REPLACE FUNCTION hive.index_builds_beside_account_operations_copyback()
 RETURNS INTEGER
@@ -1470,7 +1464,7 @@ DECLARE
   __setting TEXT := NULLIF( current_setting( 'hive.index_builds_beside_account_operations_copyback', TRUE ), '' );
 BEGIN
   IF __setting IS NULL THEN
-    RETURN 2;
+    RETURN 0;
   END IF;
   IF __setting !~ '^[0-9]{1,4}$' THEN
     RAISE EXCEPTION 'hive.index_builds_beside_account_operations_copyback must be a number of index builds, not ''%''', __setting;
