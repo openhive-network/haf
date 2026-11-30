@@ -473,8 +473,10 @@ sorts can leave a few ranges' sort files on disk at once, which stays well under
 
 The number of helpers per table comes from `hive.index_restore_helpers(table, cores)`, where cores is
 the number of hardware threads `hived` sees. By default `hafd.account_operations`, whose restore is the
-longest, gets one helper for every 8 threads beyond the first 8, at most 3 (3 on 32 threads, 1 on 16, none
-on 8). The other tables get none, because their index builds already run alongside each other. The setting
+longest, gets one helper for every 4 threads beyond the first 4, at most 15 (7 on 32 threads, 3 on 16, 1
+on 8), because each connection stages and sorts on one core. Only the first range is sorted with parallel
+workers, as the copy-back waits for it; the later ones are sorted by the connections side by side, since the
+leader of a parallel sort writes every row while its workers wait on it. The other tables get none, because their index builds already run alongside each other. The setting
 `hive.index_restore_helpers`, e.g. `ALTER DATABASE haf_block_log SET hive.index_restore_helpers = '2';`,
 sets the number for every table, and `'0'` turns helpers off. Each index build can also use PostgreSQL's
 parallel maintenance workers (`max_parallel_maintenance_workers`), set for the database or role in the
@@ -488,6 +490,11 @@ its helpers; `'0'` holds them back until `hive_account_operations_uq1` is built.
 so set it for the database or role, e.g.
 `ALTER DATABASE haf_block_log SET hive.index_builds_beside_account_operations_reorder = '2';`. `hived`
 starts the other tables' restores once the restore of `hafd.account_operations` has taken its lock.
+Once every range is sorted and until the copy-back commits (`hive.is_account_operations_copyback_running()`),
+the reorder's connections are idle while the copy-back streams the ranges back in one connection. Then each
+other table also builds up to `hive.index_builds_beside_account_operations_copyback` partial indexes at once,
+2 by default, beside the builds the cap allows; `'0'` turns that off. A partial index sorts only the rows its
+predicate selects, so these builds are short beside the table's full ones, which stay capped.
 
 Before it starts, `hive.account_operations_reorder_space_suffices()` compares that need, twice
 `pg_relation_size('hafd.account_operations')` plus a margin, with the setting

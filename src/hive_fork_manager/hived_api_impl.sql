@@ -822,6 +822,9 @@ LANGUAGE plpgsql VOLATILE
 -- of its own; 'sort' steps are claimed only once every 'stage' step is done, in account_id order, in which
 -- the copy-back streams them. _kind, when given, limits the claim to steps of that kind. Returns FALSE when
 -- there is no step to claim: no reorder runs, or each of its steps (of _kind) is done or being done.
+-- Only the first range is sorted with parallel workers, for the copy-back that waits for it: the leader of a
+-- parallel sort merges and writes every row while its workers wait on it, so the sessions sorting the later
+-- ranges side by side use the cores better.
 CREATE OR REPLACE FUNCTION hive.do_account_operations_reorder_step( in _kind TEXT DEFAULT NULL )
 RETURNS BOOLEAN
 AS
@@ -853,6 +856,9 @@ BEGIN
       USING format( '(%s,0)', __arg )::TID, format( '(%s,0)', __arg + __pages )::TID;
     GET DIAGNOSTICS __rows = ROW_COUNT;
   ELSE
+    IF __arg > 0 THEN
+      PERFORM set_config( 'max_parallel_workers_per_gather', '0', TRUE );
+    END IF;
     EXECUTE format( 'CREATE UNLOGGED TABLE hafd.%I AS SELECT * FROM hafd.%I ORDER BY account_id, account_op_seq_no'
       , 'account_operations_reorder_sorted_' || __arg, 'account_operations_reorder_part_' || __arg );
     GET DIAGNOSTICS __rows = ROW_COUNT;
@@ -1313,7 +1319,8 @@ LANGUAGE sql IMMUTABLE
 -- How many sessions hived runs hive.proc_help_restore_indexes in alongside its post-replay
 -- hive.proc_restore_indexes of the table, on a host with _cores hardware threads: the custom setting
 -- hive.index_restore_helpers, for every table, when it is set; otherwise, for hafd.account_operations,
--- whose reorder is the longest restore, one for every 8 threads beyond the first 8, at most 3; for
+-- whose reorder is the longest restore, one for every 4 threads beyond the first 4, at most 15, since each
+-- session stages and sorts on one core and the reorder's steps are spread over every session; for
 -- hafd.operations, whose index builds take as long as that reorder when run one after another, one for
 -- every 8 threads beyond the first 16, at most 2; and none for the other tables, whose few index builds
 -- run alongside those two.
@@ -1340,7 +1347,7 @@ BEGIN
   END IF;
 
   IF _table_name = 'hafd.account_operations' THEN
-    RETURN LEAST( 3, GREATEST( 0, _cores / 8 - 1 ) );
+    RETURN LEAST( 15, GREATEST( 0, _cores / 4 - 1 ) );
   END IF;
   IF _table_name = 'hafd.operations' THEN
     RETURN LEAST( 2, GREATEST( 0, _cores / 8 - 2 )
@@ -1405,6 +1412,24 @@ $function$
 LANGUAGE sql STABLE
 ;
 
+-- Whether the reorder of hafd.account_operations copies its sorted ranges back while its sessions are idle:
+-- hive.is_account_operations_reorder_running, its ranges are staged and every one of them is sorted, i.e.
+-- the staging table is left without partitions, and the copy-back that drops it has not committed. Reads
+-- only the catalog: a lock on the reorder's tables, held by a caller that builds an index next, would stall
+-- the restore that drops them.
+CREATE OR REPLACE FUNCTION hive.is_account_operations_copyback_running()
+RETURNS BOOLEAN
+AS
+$function$
+  SELECT hive.is_account_operations_reorder_running()
+    AND EXISTS( SELECT 1 FROM pg_class
+                WHERE relnamespace = 'hafd'::regnamespace AND relname = 'account_operations_reorder_staging' )
+    AND NOT EXISTS( SELECT 1 FROM pg_class
+                    WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_part\_%' );
+$function$
+LANGUAGE sql STABLE
+;
+
 -- How many index builds of a table other than hafd.account_operations hive.restore_next_index runs at once,
 -- across the table's restore and its helpers, while hive.is_account_operations_reorder_running: the custom
 -- setting hive.index_builds_beside_account_operations_reorder, 1 when unset; 0 holds the builds back until
@@ -1423,6 +1448,32 @@ BEGIN
   END IF;
   IF __setting !~ '^[0-9]{1,4}$' THEN
     RAISE EXCEPTION 'hive.index_builds_beside_account_operations_reorder must be a number of index builds, not ''%''', __setting;
+  END IF;
+  RETURN __setting::INTEGER;
+END;
+$function$
+LANGUAGE plpgsql STABLE
+;
+
+-- How many partial index builds of a table other than hafd.account_operations hive.restore_next_index runs
+-- at once beside those of hive.index_builds_beside_account_operations_reorder, across the table's restore and
+-- its helpers, while hive.is_account_operations_copyback_running: the custom setting
+-- hive.index_builds_beside_account_operations_copyback, 2 when unset; 0 adds none. The copy-back is one
+-- stream, which leaves the host's cores idle; a partial build sorts only the rows its predicate selects, so
+-- it is short beside the table's full builds, which the copy-back still runs one at a time beside.
+-- Their sessions read the setting, so it is set for the database or role, not for hived's session.
+CREATE OR REPLACE FUNCTION hive.index_builds_beside_account_operations_copyback()
+RETURNS INTEGER
+AS
+$function$
+DECLARE
+  __setting TEXT := NULLIF( current_setting( 'hive.index_builds_beside_account_operations_copyback', TRUE ), '' );
+BEGIN
+  IF __setting IS NULL THEN
+    RETURN 2;
+  END IF;
+  IF __setting !~ '^[0-9]{1,4}$' THEN
+    RAISE EXCEPTION 'hive.index_builds_beside_account_operations_copyback must be a number of index builds, not ''%''', __setting;
   END IF;
   RETURN __setting::INTEGER;
 END;
@@ -1454,6 +1505,31 @@ $function$
 LANGUAGE plpgsql VOLATILE
 ;
 
+-- Whether the caller, held back by hive.claim_index_build_slot, may build a partial index of the table now
+-- (hive.index_restore_class 2): while hive.is_account_operations_copyback_running, when it takes, until its
+-- transaction ends, one of the table's hive.index_builds_beside_account_operations_copyback slots that no
+-- other session holds.
+CREATE OR REPLACE FUNCTION hive.claim_partial_index_build_slot( in _table_name TEXT )
+RETURNS BOOLEAN
+AS
+$function$
+DECLARE
+  __slot INTEGER;
+BEGIN
+  IF _table_name = 'hafd.account_operations' OR NOT hive.is_account_operations_copyback_running() THEN
+    RETURN FALSE;
+  END IF;
+  FOR __slot IN 1 .. hive.index_builds_beside_account_operations_copyback() LOOP
+    IF pg_try_advisory_xact_lock( hashtextextended( format( 'hive.claim_partial_index_build_slot %s %s', _table_name, __slot ), 0 ) ) THEN
+      RETURN TRUE;
+    END IF;
+  END LOOP;
+  RETURN FALSE;
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
 -- Whether hive.restore_next_index may build the index or constraint: any but those of hafd.account_operations,
 -- whose hive_account_operations_uq1 hive.proc_restore_indexes builds with the table's reorder, and whose
 -- other indexes wait for that, i.e. until hive_account_operations_uq1 is past 'missing' and 'creating'.
@@ -1476,13 +1552,9 @@ $function$
 LANGUAGE sql STABLE
 ;
 
--- The order in which hive.restore_next_index claims a table's plain indexes, lowest first: an estimate of
--- how long each takes to build, longest first, so that, with helpers, the longest build starts at once
--- and the short ones fill in at the end. The build time is not known before the build, so: an index whose
--- key or predicate reads the operation body, which each row has to be decoded for, first; then an index
--- of every row of the table; then a partial index, which sorts only the rows its predicate selects;
--- within each, a longer definition, i.e. a wider key or a more complex predicate, first.
-CREATE OR REPLACE FUNCTION hive.index_restore_order( in _command TEXT )
+-- The class of an index build by its estimated length: 0 for an index whose key or predicate reads the
+-- operation body, 1 for an index of every row of the table, 2 for a partial index.
+CREATE OR REPLACE FUNCTION hive.index_restore_class( in _command TEXT )
 RETURNS INTEGER
 AS
 $function$
@@ -1490,7 +1562,22 @@ $function$
            WHEN _command ~* '\mbody_value\M' THEN 0
            WHEN _command !~* '\sWHERE\s' THEN 1
            ELSE 2
-         END * 1000000 - length( _command );
+         END;
+$function$
+LANGUAGE sql IMMUTABLE
+;
+
+-- The order in which hive.restore_next_index claims a table's plain indexes, lowest first: an estimate of
+-- how long each takes to build, longest first, so that, with helpers, the longest build starts at once
+-- and the short ones fill in at the end. The build time is not known before the build, so: an index whose
+-- key or predicate reads the operation body, which each row has to be decoded for, first; then an index
+-- of every row of the table; then a partial index, which sorts only the rows its predicate selects
+-- (hive.index_restore_class); within each, a longer definition, i.e. a wider key or a more complex predicate, first.
+CREATE OR REPLACE FUNCTION hive.index_restore_order( in _command TEXT )
+RETURNS INTEGER
+AS
+$function$
+  SELECT hive.index_restore_class( _command ) * 1000000 - length( _command );
 $function$
 LANGUAGE sql IMMUTABLE
 ;
@@ -1499,7 +1586,8 @@ LANGUAGE sql IMMUTABLE
 -- it with hive.restore_index, or the table's NOT NULL constraints with hive.restore_not_null_constraints,
 -- in the caller's transaction, which commits next, if hive.is_index_restore_ready. Plain indexes are
 -- claimed in hive.index_restore_order. Returns FALSE when there is nothing to claim, or when the table's
--- builds are held back beside the reorder of hafd.account_operations (hive.claim_index_build_slot).
+-- builds are held back beside the reorder of hafd.account_operations (hive.claim_index_build_slot), but for
+-- its partial indexes beside the reorder's copy-back (hive.claim_partial_index_build_slot).
 -- Attaching a constraint's index needs an ACCESS EXCLUSIVE lock, which would wait, stalling the readers
 -- of the table queued behind it, for every index build of another session, or deadlock with another
 -- attach: so a table's PK/UNIQUE constraints are built one at a time, and its NOT NULL constraints and
@@ -1511,12 +1599,16 @@ AS
 $function$
 DECLARE
   __command TEXT;
+  __partial_only BOOLEAN := FALSE;
 BEGIN
   IF NOT hive.claim_index_build_slot( _table_name ) THEN
-    RETURN FALSE;
+    IF NOT hive.claim_partial_index_build_slot( _table_name ) THEN
+      RETURN FALSE;
+    END IF;
+    __partial_only := TRUE;
   END IF;
 
-  IF pg_try_advisory_xact_lock( hashtextextended( 'hive.restore_next_index ' || _table_name, 0 ) ) THEN
+  IF NOT __partial_only AND pg_try_advisory_xact_lock( hashtextextended( 'hive.restore_next_index ' || _table_name, 0 ) ) THEN
     SELECT ic.command INTO __command
     FROM hafd.indexes_constraints ic
     WHERE ic.table_name = _table_name AND ic.is_foreign_key = FALSE AND ic.status = 'missing' AND ic.is_constraint
@@ -1525,7 +1617,7 @@ BEGIN
     FOR UPDATE OF ic SKIP LOCKED;
   END IF;
 
-  IF __command IS NULL AND NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints
+  IF __command IS NULL AND NOT __partial_only AND NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints
                                        WHERE table_name = _table_name AND is_foreign_key = FALSE AND status = 'missing' AND is_constraint )
      AND hive.restore_not_null_constraints( _table_name ) THEN
     RETURN TRUE;
@@ -1536,6 +1628,7 @@ BEGIN
     FROM hafd.indexes_constraints ic
     WHERE ic.table_name = _table_name AND ic.is_foreign_key = FALSE AND ic.status = 'missing' AND NOT ic.is_constraint
       AND hive.is_index_restore_ready( ic.table_name, ic.index_constraint_name )
+      AND ( NOT __partial_only OR hive.index_restore_class( ic.command ) = 2 )
       AND NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints
                       WHERE table_name = _table_name AND is_foreign_key = FALSE AND status = 'missing' AND is_constraint
                         AND NOT ( table_name = 'hafd.account_operations' AND index_constraint_name = 'hive_account_operations_uq1'

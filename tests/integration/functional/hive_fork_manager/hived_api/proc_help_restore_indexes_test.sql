@@ -115,10 +115,11 @@ BEGIN
     ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ),
         'The reorder left its tables behind';
 
-    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 32 ) = 3, 'Wrong helper count for 32 threads';
-    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 16 ) = 1, 'Wrong helper count for 16 threads';
-    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 8 ) = 0, 'Wrong helper count for 8 threads';
-    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 128 ) = 3, 'Wrong helper count for 128 threads';
+    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 32 ) = 7, 'Wrong helper count for 32 threads';
+    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 16 ) = 3, 'Wrong helper count for 16 threads';
+    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 8 ) = 1, 'Wrong helper count for 8 threads';
+    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 4 ) = 0, 'Wrong helper count for 4 threads';
+    ASSERT hive.index_restore_helpers( 'hafd.account_operations', 128 ) = 15, 'Wrong helper count for 128 threads';
     PERFORM set_config( 'max_parallel_workers', '16', TRUE );
     PERFORM set_config( 'max_parallel_maintenance_workers', '4', TRUE );
     ASSERT hive.index_restore_helpers( 'hafd.operations', 32 ) = 2, 'Wrong helper count of hafd.operations for 32 threads';
