@@ -399,6 +399,64 @@ END;
 $BODY$
 ;
 
+-- The tables hived vacuums itself during a massive sync, the VACUUM it runs on each, and its heap size in pages.
+-- hafd.account_operations is not frozen: its reorder after the sync rewrites it frozen.
+CREATE OR REPLACE FUNCTION hive.massive_sync_vacuums()
+    RETURNS TABLE( table_name TEXT, vacuum_cmd TEXT, heap_pages BIGINT )
+    LANGUAGE sql
+    VOLATILE
+AS
+$BODY$
+    SELECT
+          t.table_name
+        , format( 'VACUUM (%s) hafd.%I', t.options, t.table_name )
+        , pg_relation_size( format( 'hafd.%I', t.table_name )::REGCLASS ) / current_setting( 'block_size' )::BIGINT
+    FROM ( VALUES
+          ( 'operations', 'FREEZE, TRUNCATE false' )
+        , ( 'transactions', 'FREEZE, TRUNCATE false' )
+        , ( 'blocks', 'FREEZE, TRUNCATE false' )
+        , ( 'account_operations', 'TRUNCATE false' )
+    ) AS t( table_name, options );
+$BODY$
+;
+
+-- Called by hived when a massive sync starts, while it vacuums the tables of hive.massive_sync_vacuums itself:
+-- an insert autovacuum reaches their pages only after they were written out, and writes them a second time.
+-- The threshold is set apart from autovacuum_vacuum_insert_scale_factor, so restoring it brings that back unchanged.
+CREATE OR REPLACE FUNCTION hive.disable_insert_autovacuum_of_irreversible()
+    RETURNS void
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __table TEXT;
+BEGIN
+    FOR __table IN SELECT v.table_name FROM hive.massive_sync_vacuums() v LOOP
+        EXECUTE format( 'ALTER TABLE hafd.%I SET ( autovacuum_vacuum_insert_threshold = -1 )', __table );
+    END LOOP;
+END;
+$BODY$
+;
+
+-- Called by hived when a massive sync ends and at its start, so a sync that crashed or was stopped
+-- does not leave insert autovacuum off.
+CREATE OR REPLACE FUNCTION hive.restore_insert_autovacuum_of_irreversible()
+    RETURNS void
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __table TEXT;
+BEGIN
+    FOR __table IN SELECT v.table_name FROM hive.massive_sync_vacuums() v LOOP
+        EXECUTE format( 'ALTER TABLE hafd.%I RESET ( autovacuum_vacuum_insert_threshold )', __table );
+    END LOOP;
+END;
+$BODY$
+;
+
 CREATE OR REPLACE FUNCTION hive.enable_fk_of_irreversible()
     RETURNS void
     LANGUAGE plpgsql

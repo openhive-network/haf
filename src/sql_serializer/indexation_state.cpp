@@ -6,6 +6,7 @@
 #include <hive/plugins/sql_serializer/sql_serializer_plugin.hpp>
 #include <hive/plugins/sql_serializer/fake_data_dumper.h>
 #include <hive/plugins/sql_serializer/livesync_data_dumper.h>
+#include <hive/plugins/sql_serializer/massive_sync_vacuum.hpp>
 #include <hive/plugins/sql_serializer/reindex_data_dumper.h>
 #include <hive/plugins/sql_serializer/queries_commit_data_processor.h>
 #include <hive/plugins/sql_serializer/all_accounts_dumper.h>
@@ -185,6 +186,7 @@ indexation_state::indexation_state(
   , uint32_t index_monitor_retry_budget_seconds
   , massive_index_policy index_policy
   , index_build_deferral build_deferral
+  , bool vacuum_during_massive_sync
 )
   : _main_plugin( main_plugin )
   , _chain_db( chain_db )
@@ -198,6 +200,7 @@ indexation_state::indexation_state(
   , _psql_pruning_tail_size( pruning_tail_size )
   , _psql_wal_queue_depth( wal_queue_depth )
   , _lite_mode( lite_mode )
+  , _vacuum_during_massive_sync( vacuum_during_massive_sync )
   , _irreversible_block_num( NO_IRREVERSIBLE_BLOCK )
   , _indexes_controler( db_url, psql_index_threshold, index_monitor_retry_budget_seconds, index_policy, build_deferral, app )
   , _write_ahead_log{write_ahead_log}
@@ -224,6 +227,10 @@ indexation_state::indexation_state(
   );
   interrupted_massive_checker.trigger( data_processor::data_chunk_ptr(), 0 );
   interrupted_massive_checker.join();
+
+  // A massive sync stopped without ending (crash, kill) left insert autovacuum off; the next one turns it off again.
+  if ( _vacuum_during_massive_sync )
+    restore_insert_autovacuum_of_irreversible( _db_url, theApp );
 
   cached_data_t empty_data{0};
   set_state( INDEXATION::START );
@@ -427,6 +434,7 @@ indexation_state::update_state(
           , _psql_transactions_threads_number
           , _psql_account_operations_threads_number
           , _psql_pruning_tail_size
+          , _vacuum_during_massive_sync
           , use_synchronous_mode
         );
       }
@@ -467,6 +475,7 @@ indexation_state::update_state(
           , _psql_transactions_threads_number
           , _psql_account_operations_threads_number
           , _psql_pruning_tail_size
+          , _vacuum_during_massive_sync
           , use_synchronous_mode
         );
       }
