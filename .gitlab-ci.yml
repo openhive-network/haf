@@ -122,8 +122,20 @@ workflow:
       when: never
     - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
       when: never
+    # Protected refs run only on trusted hive-builder runners, all other refs only on
+    # untrusted ones; every job's tags carry $RUNNER_TRUST (ccc templates default it to trusted)
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        RUNNER_TRUST: trusted
     - if: $CI_COMMIT_TAG
+      variables:
+        RUNNER_TRUST: untrusted
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        RUNNER_TRUST: trusted
     - if: $CI_COMMIT_BRANCH
+      variables:
+        RUNNER_TRUST: untrusted
 
 include:
   - template: Workflows/Branch-Pipelines.gitlab-ci.yml
@@ -250,6 +262,7 @@ verify_poetry_lock_sanity:
     - !reference [.init_submodules, before_script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 verify_poetry_lock_stability:
   extends: .verify_poetry_lock_stability_template
@@ -258,6 +271,7 @@ verify_poetry_lock_stability:
     PYPROJECT_DIR: "$CI_PROJECT_DIR/tests/integration/haf-local-tools"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # sudo-rs (Ubuntu 26.04, the HAF image) ignores `sudo -E`; require explicit --preserve-env=VAR,...
 verify_sudo_preserve_env:
@@ -270,6 +284,7 @@ verify_sudo_preserve_env:
     - scripts/ci-helpers/check_sudo_preserve_env.sh
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # =============================================================================
 # Change Detection & Quick Test Setup
@@ -518,6 +533,7 @@ detect_changes:
   tags:
     - public-runner-docker
     - data-cache-storage  # Needs NFS access to find caches
+    - $RUNNER_TRUST
 
 .haf_image_build:
   extends: .prepare_haf_image
@@ -854,6 +870,7 @@ detect_changes:
     - !reference [.init_submodules_full, before_script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 haf_image_build:
   extends: .haf_image_build
@@ -867,6 +884,7 @@ haf_image_build:
     POSTGRES_VERSION: "18"
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
       source docker_image_name.env
@@ -895,6 +913,7 @@ haf_image_build_testnet:
     POSTGRES_VERSION: "18"
   tags:
     - bigjob
+    - $RUNNER_TRUST
   after_script:
     - |
       source docker_image_name.env
@@ -924,6 +943,7 @@ haf_image_build_mirrornet:
     POSTGRES_VERSION: "18"
   tags:
     - bigjob
+    - $RUNNER_TRUST
   # Tag mirrornet images for Denser's CI and external publishing
   after_script:
     - |
@@ -959,6 +979,7 @@ haf_image_build_pg17:
     PG_IMAGE_SUBPATH: "pg17"
   tags:
     - bigjob
+    - $RUNNER_TRUST
   # Add latest/stable/version aliases like the testnet/mirrornet variants do --
   # without this the pg17 image is only reachable by commit sha.
   after_script:
@@ -1045,6 +1066,7 @@ haf_image_build_pg17:
   tags:
     - public-runner-docker
     - fastest
+    - $RUNNER_TRUST
 
 hfm_functional_tests:
   extends: .hfm_functional_tests
@@ -1137,6 +1159,7 @@ haf_system_tests:
   tags:
     - public-runner-docker
     - fastest
+    - $RUNNER_TRUST
 
 haf_forking_tests:
   extends: .job-defaults
@@ -1171,6 +1194,7 @@ haf_forking_tests:
   tags:
     - public-runner-docker
     - fastest
+    - $RUNNER_TRUST
 
 dump_snapshot_5m_mirrornet:
   extends: .job-defaults
@@ -1210,6 +1234,7 @@ dump_snapshot_5m_mirrornet:
     - public-runner-docker
     - data-cache-storage
     - fastest
+    - $RUNNER_TRUST
 
 haf_system_tests_mirrornet:
   stage: build_and_test_phase_2
@@ -1262,6 +1287,7 @@ haf_system_tests_mirrornet:
     - data-cache-storage
     - fast
     - bigjob
+    - $RUNNER_TRUST
 
 applications_system_tests:
   extends: .job-defaults
@@ -1296,6 +1322,7 @@ applications_system_tests:
   interruptible: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 .replay_step:
   extends: .job-defaults
@@ -1346,6 +1373,7 @@ applications_system_tests:
   interruptible: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_with_haf:
   extends: .replay_step
@@ -1417,6 +1445,7 @@ replay_with_update:
       - "node_logs1.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_with_json_metadata:
   extends: .job-defaults
@@ -1440,6 +1469,7 @@ replay_with_json_metadata:
     when: always
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_with_app:
   extends: .job-defaults
@@ -1461,6 +1491,7 @@ replay_with_app:
       - "node_logs1.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_live_pruned_with_app:
   extends: .job-defaults
@@ -1482,6 +1513,7 @@ replay_live_pruned_with_app:
       - "node_logs1.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_block_log_pruned_with_app:
   extends: .job-defaults
@@ -1503,6 +1535,7 @@ replay_block_log_pruned_with_app:
       - "node_logs1.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_restarts_with_app:
   extends: .job-defaults
@@ -1522,6 +1555,7 @@ replay_restarts_with_app:
       - "node_logs.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 replay_with_restart:
   extends: .job-defaults
@@ -1541,6 +1575,7 @@ replay_with_restart:
       - "node_logs.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 update_with_wrong_table_schema:
   extends: .job-defaults
@@ -1561,6 +1596,7 @@ update_with_wrong_table_schema:
       - "node_logs.log"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # job responsible for replaying data using preconfigured filtering options specified in given config.ini file
 replay_filtered_haf_data_accounts_body_operations:
@@ -1591,6 +1627,7 @@ replay_filtered_haf_data_accounts_body_operations:
     - public-runner-docker
     - data-cache-storage
     - fastest
+    - $RUNNER_TRUST
 
 block_api_tests:
   extends: .jmeter_benchmark_job
@@ -1634,6 +1671,7 @@ block_api_tests:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
   before_script:
     # Install git (not in benchmark-test-runner image) for submodule init
@@ -1731,6 +1769,7 @@ prepare_haf_data:
     - public-runner-docker
     - data-cache-storage
     - fastest
+    - $RUNNER_TRUST
 
 prepare_haf_data_pg17:
   extends: .prepare_haf_data_5m
@@ -1774,6 +1813,7 @@ prepare_haf_data_pg17:
     - public-runner-docker
     - data-cache-storage
     - fastest
+    - $RUNNER_TRUST
 
 # Publishes the 5M replay cache of $HAF_COMMIT as hive/haf/fixture-5m:<commit>:
 # the HAF image with the replayed database in an image layer, serving it without
@@ -1815,6 +1855,7 @@ build_haf_fixture_image:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 dead_app_auto_detach:
   extends: .job-defaults
@@ -1861,6 +1902,7 @@ dead_app_auto_detach:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 start_haf_as_service:
   extends: .job-defaults
@@ -1924,6 +1966,7 @@ start_haf_as_service:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 cleanup_haf_cache_manual:
   extends: .cleanup_cache_manual_template
@@ -1934,6 +1977,7 @@ cleanup_haf_cache_manual:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 cleanup_haf_snapshot_from_cache:
   extends: .cleanup_cache_manual_template
@@ -1944,6 +1988,7 @@ cleanup_haf_snapshot_from_cache:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 cleanup_old_haf_cache:
   extends: .cleanup_old_cache_template
@@ -1954,6 +1999,7 @@ cleanup_old_haf_cache:
     - public-runner-docker
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 publish_images:
   extends: .docker_publish_job_template
@@ -1977,6 +2023,7 @@ double_haf_replay_tests:
   - docker context ls
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 op_body_filter_tests:
   extends: .job-defaults
@@ -2004,6 +2051,7 @@ op_body_filter_tests:
   interruptible: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>| HAF LOCAL TOOLS WHEEL |>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 
@@ -2014,6 +2062,7 @@ build_haf_local_tools_wheel:
     PYPROJECT_DIR: "$CI_PROJECT_DIR/tests/integration/haf-local-tools"
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 deploy_haf_local_tools_wheel:
   stage: publish
@@ -2026,5 +2075,6 @@ deploy_haf_local_tools_wheel:
       artifacts: true
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<| HAF LOCAL TOOLS WHEEL |<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
