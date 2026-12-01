@@ -19,6 +19,7 @@ namespace hive::chain{
 
 namespace hive::plugins::sql_serializer {
   class data_dumper;
+  class insert_autovacuum_restorer;
   class sql_serializer_plugin;
   struct cached_data_t;
 
@@ -117,8 +118,9 @@ namespace hive::plugins::sql_serializer {
       const uint32_t _psql_pruning_tail_size;
       const uint32_t _psql_wal_queue_depth;
       const bool _lite_mode;
-      /// psql-massive-sync-vacuum: hived vacuums the tables a massive sync fills itself, with their insert autovacuum off
-      const bool _vacuum_during_massive_sync;
+      /// psql-massive-sync-vacuum: hived vacuums the tables a massive sync fills itself, with their insert autovacuum off;
+      /// null when it is off. Declared before _dumper, whose massive sync uses it.
+      const std::shared_ptr< insert_autovacuum_restorer > _insert_autovacuum;
 
       hive::chain::database::signal_connection_ptr _on_irreversible_block_conn;
       std::shared_ptr< data_dumper > _dumper;

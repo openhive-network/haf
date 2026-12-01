@@ -420,11 +420,62 @@ $BODY$
 $BODY$
 ;
 
+-- The sessions holding a lock on _table that ALTER TABLE ... SET/RESET ( reloption ), which takes SHARE UPDATE EXCLUSIVE,
+-- waits for. Each is given by its pid, backend type, lock mode and query; PostgreSQL shows the query of another role's
+-- session only to a superuser or a member of pg_read_all_stats. NULL when there is none.
+CREATE OR REPLACE FUNCTION hive.share_update_exclusive_lock_holders( _table REGCLASS )
+    RETURNS TEXT
+    LANGUAGE sql
+    STABLE
+AS
+$BODY$
+    SELECT string_agg( format( 'pid %s (%s, %s): %s', a.pid, a.backend_type, l.mode, a.query ), '; ' ORDER BY a.pid )
+    FROM pg_locks l
+    JOIN pg_stat_activity a ON a.pid = l.pid
+    WHERE l.locktype = 'relation'
+      AND l.database = ( SELECT d.oid FROM pg_database d WHERE d.datname = current_database() )
+      AND l.relation = _table
+      AND l.granted
+      AND l.pid <> pg_backend_pid()
+      AND l.mode IN ( 'ShareUpdateExclusiveLock', 'ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock' );
+$BODY$
+;
+
+-- Runs _alter, an ALTER TABLE of _table, unless its lock is not granted within _lock_timeout. Returns NULL when it ran,
+-- otherwise leaves the table as it was and returns hive.share_update_exclusive_lock_holders( _table ), or
+-- 'no session any more' when the holder ended in the meantime.
+-- A running VACUUM (also an anti-wraparound autovacuum, which PostgreSQL does not cancel for a waiter), ANALYZE
+-- or CREATE INDEX holds such a lock for as long as it runs.
+CREATE OR REPLACE FUNCTION hive.alter_table_unless_locked( _table REGCLASS, _alter TEXT, _lock_timeout INTERVAL )
+    RETURNS TEXT
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __caller_lock_timeout TEXT := current_setting( 'lock_timeout' );
+BEGIN
+    PERFORM set_config( 'lock_timeout', ( ceil( extract( epoch FROM _lock_timeout ) * 1000 ) )::BIGINT::TEXT, TRUE );
+    EXECUTE _alter;
+    PERFORM set_config( 'lock_timeout', __caller_lock_timeout, TRUE );
+    RETURN NULL;
+EXCEPTION WHEN lock_not_available THEN
+    -- the aborted block has already reverted lock_timeout
+    RETURN COALESCE( hive.share_update_exclusive_lock_holders( _table ), 'no session any more' );
+END;
+$BODY$
+;
+
+DROP FUNCTION IF EXISTS hive.disable_insert_autovacuum_of_irreversible();
+DROP FUNCTION IF EXISTS hive.restore_insert_autovacuum_of_irreversible();
+
 -- Called by hived when a massive sync starts, while it vacuums the tables of hive.massive_sync_vacuums itself:
 -- an insert autovacuum reaches their pages only after they were written out, and writes them a second time.
 -- The threshold is set apart from autovacuum_vacuum_insert_scale_factor, so restoring it brings that back unchanged.
-CREATE OR REPLACE FUNCTION hive.disable_insert_autovacuum_of_irreversible()
-    RETURNS void
+-- Returns the tables left to insert autovacuum because their lock was not granted within _lock_timeout,
+-- with the sessions that held it (hive.alter_table_unless_locked).
+CREATE OR REPLACE FUNCTION hive.disable_insert_autovacuum_of_irreversible( _lock_timeout INTERVAL )
+    RETURNS TABLE( locked_table TEXT, lock_holders TEXT )
     LANGUAGE plpgsql
     VOLATILE
 AS
@@ -432,17 +483,28 @@ $BODY$
 DECLARE
     __table TEXT;
 BEGIN
-    FOR __table IN SELECT v.table_name FROM hive.massive_sync_vacuums() v LOOP
-        EXECUTE format( 'ALTER TABLE hafd.%I SET ( autovacuum_vacuum_insert_threshold = -1 )', __table );
+    FOR __table IN SELECT v.table_name FROM hive.massive_sync_vacuums() v ORDER BY v.table_name LOOP
+        locked_table := format( 'hafd.%I', __table );
+        lock_holders := hive.alter_table_unless_locked(
+              locked_table::REGCLASS
+            , format( 'ALTER TABLE %s SET ( autovacuum_vacuum_insert_threshold = -1 )', locked_table )
+            , _lock_timeout
+        );
+        IF lock_holders IS NOT NULL THEN
+            RETURN NEXT;
+        END IF;
     END LOOP;
 END;
 $BODY$
 ;
 
 -- Called by hived when a massive sync ends and at its start, so a sync that crashed or was stopped
--- does not leave insert autovacuum off.
-CREATE OR REPLACE FUNCTION hive.restore_insert_autovacuum_of_irreversible()
-    RETURNS void
+-- does not leave insert autovacuum off. Alters only the tables that carry the threshold
+-- hive.disable_insert_autovacuum_of_irreversible sets, so with none it takes no lock.
+-- Returns the tables still without insert autovacuum because their lock was not granted within _lock_timeout,
+-- with the sessions that held it (hive.alter_table_unless_locked); the caller is to call it again later.
+CREATE OR REPLACE FUNCTION hive.restore_insert_autovacuum_of_irreversible( _lock_timeout INTERVAL )
+    RETURNS TABLE( locked_table TEXT, lock_holders TEXT )
     LANGUAGE plpgsql
     VOLATILE
 AS
@@ -450,8 +512,22 @@ $BODY$
 DECLARE
     __table TEXT;
 BEGIN
-    FOR __table IN SELECT v.table_name FROM hive.massive_sync_vacuums() v LOOP
-        EXECUTE format( 'ALTER TABLE hafd.%I RESET ( autovacuum_vacuum_insert_threshold )', __table );
+    FOR __table IN
+        SELECT v.table_name
+        FROM hive.massive_sync_vacuums() v
+        JOIN pg_class c ON c.oid = format( 'hafd.%I', v.table_name )::REGCLASS
+        WHERE c.reloptions @> ARRAY[ 'autovacuum_vacuum_insert_threshold=-1' ]
+        ORDER BY v.table_name
+    LOOP
+        locked_table := format( 'hafd.%I', __table );
+        lock_holders := hive.alter_table_unless_locked(
+              locked_table::REGCLASS
+            , format( 'ALTER TABLE %s RESET ( autovacuum_vacuum_insert_threshold )', locked_table )
+            , _lock_timeout
+        );
+        IF lock_holders IS NOT NULL THEN
+            RETURN NEXT;
+        END IF;
     END LOOP;
 END;
 $BODY$

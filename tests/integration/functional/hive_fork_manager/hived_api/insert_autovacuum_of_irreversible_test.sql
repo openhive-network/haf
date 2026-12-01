@@ -3,7 +3,8 @@ CREATE OR REPLACE PROCEDURE test_hived_test_given()
 AS
 $BODY$
 BEGIN
-    PERFORM hive.disable_insert_autovacuum_of_irreversible();
+    ASSERT NOT EXISTS ( SELECT 1 FROM hive.disable_insert_autovacuum_of_irreversible( '3 s' ) )
+    , 'hive.disable_insert_autovacuum_of_irreversible should report no table as locked when no other session locks one';
 END;
 $BODY$
 ;
@@ -30,7 +31,8 @@ CREATE OR REPLACE PROCEDURE test_hived_test_when()
 AS
 $BODY$
 BEGIN
-    PERFORM hive.restore_insert_autovacuum_of_irreversible();
+    ASSERT NOT EXISTS ( SELECT 1 FROM hive.restore_insert_autovacuum_of_irreversible( '3 s' ) )
+    , 'hive.restore_insert_autovacuum_of_irreversible should report no table as locked when no other session locks one';
 END;
 $BODY$
 ;
@@ -65,6 +67,37 @@ BEGIN
         , 'operations:VACUUM (FREEZE, TRUNCATE false) hafd.operations'
         , 'transactions:VACUUM (FREEZE, TRUNCATE false) hafd.transactions'
     ], 'hive.massive_sync_vacuums should freeze operations, transactions and blocks and vacuum account_operations';
+END;
+$BODY$
+;
+
+-- hived restores insert autovacuum at every start: with no table that has it off, it must not ALTER (and lock) any
+CREATE OR REPLACE PROCEDURE test_hived_test_then()
+    LANGUAGE 'plpgsql'
+AS
+$BODY$
+DECLARE
+    __pg_class_row_versions TEXT[];
+BEGIN
+    __pg_class_row_versions := ARRAY(
+        SELECT format( '%s:%s', relname, xmin ) FROM pg_class
+        WHERE relnamespace = 'hafd'::REGNAMESPACE AND relname IN ( SELECT table_name FROM hive.massive_sync_vacuums() )
+        ORDER BY relname
+    );
+
+    ASSERT NOT EXISTS ( SELECT 1 FROM hive.restore_insert_autovacuum_of_irreversible( '3 s' ) )
+    , 'hive.restore_insert_autovacuum_of_irreversible should report no table when none has insert autovacuum off';
+
+    ASSERT __pg_class_row_versions = ARRAY(
+        SELECT format( '%s:%s', relname, xmin ) FROM pg_class
+        WHERE relnamespace = 'hafd'::REGNAMESPACE AND relname IN ( SELECT table_name FROM hive.massive_sync_vacuums() )
+        ORDER BY relname
+    ), 'hive.restore_insert_autovacuum_of_irreversible should not alter a table that has insert autovacuum on';
+
+    ASSERT NOT EXISTS (
+        SELECT 1 FROM pg_locks
+        WHERE pid = pg_backend_pid() AND locktype = 'relation' AND mode = 'ShareUpdateExclusiveLock'
+    ), 'hive.restore_insert_autovacuum_of_irreversible should take no table lock when no table has insert autovacuum off';
 END;
 $BODY$
 ;
