@@ -49,6 +49,7 @@ namespace hive::plugins::sql_serializer {
         , uint32_t index_monitor_retry_budget_seconds = DEFAULT_INDEX_MONITOR_RETRY_BUDGET
         , massive_index_policy index_policy = massive_index_policy::drop_all
         , index_build_deferral build_deferral = index_build_deferral{}
+        , bool vacuum_during_massive_sync = true
       );
       ~indexation_state() = default;
       indexation_state& operator=( indexation_state& ) = delete;
@@ -116,6 +117,8 @@ namespace hive::plugins::sql_serializer {
       const uint32_t _psql_pruning_tail_size;
       const uint32_t _psql_wal_queue_depth;
       const bool _lite_mode;
+      /// psql-massive-sync-vacuum: hived vacuums the tables a massive sync fills itself, with their insert autovacuum off
+      const bool _vacuum_during_massive_sync;
 
       hive::chain::database::signal_connection_ptr _on_irreversible_block_conn;
       std::shared_ptr< data_dumper > _dumper;

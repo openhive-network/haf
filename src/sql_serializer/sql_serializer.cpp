@@ -317,6 +317,7 @@ public:
     , massive_index_policy _psql_massive_index_policy
     , index_build_deferral _index_build_deferral
     , contexts_compactor::settings _contexts_compaction_settings
+    , bool _vacuum_during_massive_sync
   )
   :   db_url{url},
       chain_db{_chain_db},
@@ -343,7 +344,8 @@ public:
                          _psql_lite_mode,
                          _psql_index_monitor_retry_budget,
                          _psql_massive_index_policy,
-                         _index_build_deferral),
+                         _index_build_deferral,
+                         _vacuum_during_massive_sync),
       _vacuum_cleaner( db_url ),
       _contexts_compactor( db_url, _contexts_compaction_settings )
   {
@@ -1028,6 +1030,7 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-contexts-compaction-threshold", appbase::bpo::value<uint32_t>()->default_value( contexts_compactor::settings{}.threshold_pages ), "while live, hafd.contexts is rewritten with VACUUM FULL once its heap has more pages than this; 0 disables the compaction")
                     ("psql-contexts-compaction-gate-timeout", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( contexts_compactor::settings{}.gate_timeout.count() ) ), "milliseconds a compaction of hafd.contexts polls for a moment no application iterates (it never queues for the gate, so applications never wait behind it) before it is skipped until a later block; must be greater than 0")
                     ("psql-contexts-compaction-lock-timeout", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( contexts_compactor::settings{}.lock_timeout.count() ) ), "milliseconds VACUUM FULL hafd.contexts waits for its table lock before the compaction is skipped until a later block; must be greater than 0. It bounds only that wait: once the lock is granted, hived's statements on the table and new applications' iterations wait for the whole rewrite")
+                    ("psql-massive-sync-vacuum", appbase::bpo::value<bool>()->default_value( true ), "during a massive sync hived itself freezes hafd.operations, hafd.transactions and hafd.blocks and vacuums hafd.account_operations, each time they grew by a quarter of shared_buffers, while their pages are still in shared buffers, and turns their insert autovacuum off until the sync ends (and at its start, after a sync that crashed). false leaves both the vacuums and the tables' autovacuum settings to PostgreSQL")
                     ;
 }
 
@@ -1077,6 +1080,7 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
         , std::chrono::milliseconds( options["psql-contexts-compaction-gate-timeout"].as<uint32_t>() )
         , std::chrono::milliseconds( options["psql-contexts-compaction-lock-timeout"].as<uint32_t>() )
       }
+    , options["psql-massive-sync-vacuum"].as<bool>()
   );
 
   // settings

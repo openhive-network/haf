@@ -116,6 +116,7 @@ ADD_TEST( NAME test_update_script
  ADD_SQL_FUNCTIONAL_TEST( hived_api/schema_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/vacuum_skips_truncation_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/request_freeze_of_irreversible_test.sql )
+ ADD_SQL_FUNCTIONAL_TEST( hived_api/insert_autovacuum_of_irreversible_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/back_from_fork_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/push_block_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/set_irreversible_test.sql )
