@@ -127,21 +127,27 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     bool _allow_add_operation = on_before_new_operation( account_name, is_current_operation );
 
     const hive::chain::account_object* account_ptr = _chain_db.find_account(account_name);
-    const hive::chain::account_object* account_owner_ptr = _chain_db.find_account(account_owner_name);
 
     if( account_ptr == nullptr )
       return;
 
     account_ops_seq_object::id_type account_id(account_ptr->get_id());
-    account_ops_seq_object::id_type account_owner_id(account_owner_ptr->get_id());
 
-    const account_ops_seq_object* op_seq_obj = _chain_db.find< account_ops_seq_object, hive::chain::by_id >( account_id );
+    const account_ops_seq_object* op_seq_obj = _chain_db.find< account_ops_seq_object, by_id_hash >( account_id );
 
     if( op_seq_obj == nullptr )
       return;
 
     if( _psql_dump_account_operations && _allow_add_operation )
+    {
+      const hive::chain::account_object* account_owner_ptr =
+        account_owner_name == account_name ? account_ptr : _chain_db.find_account(account_owner_name);
+      FC_ASSERT( account_owner_ptr != nullptr, "owner ${owner} of an operation impacting ${name} does not exist in chain database",
+        ("owner", account_owner_name)("name", account_name) );
+      account_ops_seq_object::id_type account_owner_id(account_owner_ptr->get_id());
+
       _cached_data.account_operations.emplace_back(_block_num, operation_id, account_id, account_owner_id, op_seq_obj->operation_count, operation_type_id);
+    }
 
     _chain_db.modify( *op_seq_obj, [&]( account_ops_seq_object& o)
     {
