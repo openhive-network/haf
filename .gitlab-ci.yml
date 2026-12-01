@@ -2008,6 +2008,11 @@ publish_images:
     # (haf_api_node selects pg17 with HAF_IMAGE=.../haf/pg17).
     # Note: testnet is not published externally (internal use only)
     PUBLISH_IMAGES: "haf mirrornet pg17"
+  # The ccc template this extends predates ccc#95, so its tags lack $RUNNER_TRUST;
+  # publishing runs on protected tags only and must stay on the trusted runners
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
 
 double_haf_replay_tests:
   extends: .docker_image_builder_job
