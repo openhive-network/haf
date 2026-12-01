@@ -203,3 +203,104 @@ def test_insert_autovacuum_restored_after_restart_mid_replay(haf_node: HafNode) 
 
     log = (haf_node.directory / "stderr.log").read_text(errors="replace")
     assert "PROFILE: Massive sync vacuum up to block" in log
+
+
+START_STATE_LOG_LINE = "Entered START sync state"
+# hived's lock timeout (3 s) for each table, with room for its start
+START_TIMEOUT_SECONDS = 60
+# hived's retry interval (30 s), twice, with room for the replay's end
+RESTORE_TIMEOUT_SECONDS = 120
+
+
+def release_lock_when_hived_starts(
+    haf_node: HafNode,
+    lock_holder: sqlalchemy.Connection,
+    started_while_locked: list[bool],
+) -> None:
+    """Holds the lock until hived enters its START state or START_TIMEOUT_SECONDS pass, then releases it."""
+    log = haf_node.directory / "stderr.log"
+    deadline = time.monotonic() + START_TIMEOUT_SECONDS
+    try:
+        while time.monotonic() < deadline:
+            if log.exists() and START_STATE_LOG_LINE in log.read_text(errors="replace"):
+                started_while_locked.append(True)
+                return
+            time.sleep(0.2)
+        started_while_locked.append(False)
+    finally:
+        lock_holder.rollback()
+
+
+def test_start_does_not_wait_for_a_lock_on_a_table_to_restore(
+    haf_node: HafNode,
+) -> None:
+    """
+    hived starts while hafd.operations still has insert autovacuum off and another session holds a lock its
+    ALTER TABLE waits for (as a long VACUUM or CREATE INDEX would): hived reaches its START state without waiting
+    for that session, warns which session holds the table, and turns insert autovacuum back on once it is released.
+    """
+    if not hived_vacuums_massive_sync():
+        pytest.skip(
+            "the hived under test predates its own massive sync vacuum (no --psql-massive-sync-vacuum option)"
+        )
+    # GIVEN
+    init_node = create_and_run_init_node_with_retry()
+    transaction_0, transaction_1 = prepare_and_send_transactions(init_node)
+    stop_block = transaction_1["block_num"]
+
+    admin_engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    with admin_engine.connect() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE hafd.operations SET ( autovacuum_vacuum_insert_threshold = -1 )"
+            )
+        )
+    lock_engine = sqlalchemy.create_engine(haf_node.database_url, poolclass=NullPool)
+    lock_holder = lock_engine.connect()
+    lock_holder.execute(
+        text("LOCK TABLE hafd.operations IN SHARE UPDATE EXCLUSIVE MODE")
+    )
+    holder_pid = lock_holder.execute(text("SELECT pg_backend_pid()")).scalar_one()
+
+    started_while_locked: list[bool] = []
+    releaser = threading.Thread(
+        target=release_lock_when_hived_starts,
+        args=(haf_node, lock_holder, started_while_locked),
+    )
+    releaser.start()
+
+    # WHEN
+    try:
+        haf_node.run(
+            replay_from=init_node.block_log,
+            stop_at_block=stop_block,
+            wait_for_live=False,
+        )
+        haf_node.wait_for_transaction_in_database(transaction_0)
+        haf_node.wait_for_transaction_in_database(transaction_1)
+    finally:
+        releaser.join()
+        lock_holder.close()
+        lock_engine.dispose()
+
+    # THEN
+    assert started_while_locked == [True], (
+        f"hived should enter its START state while another session locks hafd.operations, within {START_TIMEOUT_SECONDS} s"
+    )
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    assert "Insert autovacuum of hafd.operations is still off" in log
+    assert f"pid {holder_pid} (client backend, ShareUpdateExclusiveLock)" in log, (
+        "the warning should name the session holding the lock"
+    )
+
+    deadline = time.monotonic() + RESTORE_TIMEOUT_SECONDS
+    with admin_engine.connect() as conn:
+        while (thresholds := dict(conn.execute(text(INSERT_THRESHOLDS)).all())) != {}:
+            assert time.monotonic() < deadline, (
+                f"insert autovacuum should be back on once the lock is released, still off: {thresholds}"
+            )
+            time.sleep(1)
+    admin_engine.dispose()
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)

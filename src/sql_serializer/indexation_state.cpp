@@ -200,7 +200,7 @@ indexation_state::indexation_state(
   , _psql_pruning_tail_size( pruning_tail_size )
   , _psql_wal_queue_depth( wal_queue_depth )
   , _lite_mode( lite_mode )
-  , _vacuum_during_massive_sync( vacuum_during_massive_sync )
+  , _insert_autovacuum( vacuum_during_massive_sync ? std::make_shared< insert_autovacuum_restorer >( db_url, app ) : nullptr )
   , _irreversible_block_num( NO_IRREVERSIBLE_BLOCK )
   , _indexes_controler( db_url, psql_index_threshold, index_monitor_retry_budget_seconds, index_policy, build_deferral, app )
   , _write_ahead_log{write_ahead_log}
@@ -229,8 +229,8 @@ indexation_state::indexation_state(
   interrupted_massive_checker.join();
 
   // A massive sync stopped without ending (crash, kill) left insert autovacuum off; the next one turns it off again.
-  if ( _vacuum_during_massive_sync )
-    restore_insert_autovacuum_of_irreversible( _db_url, theApp );
+  if ( _insert_autovacuum )
+    _insert_autovacuum->restore();
 
   cached_data_t empty_data{0};
   set_state( INDEXATION::START );
@@ -434,7 +434,7 @@ indexation_state::update_state(
           , _psql_transactions_threads_number
           , _psql_account_operations_threads_number
           , _psql_pruning_tail_size
-          , _vacuum_during_massive_sync
+          , _insert_autovacuum
           , use_synchronous_mode
         );
       }
@@ -475,7 +475,7 @@ indexation_state::update_state(
           , _psql_transactions_threads_number
           , _psql_account_operations_threads_number
           , _psql_pruning_tail_size
-          , _vacuum_during_massive_sync
+          , _insert_autovacuum
           , use_synchronous_mode
         );
       }

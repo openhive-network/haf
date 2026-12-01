@@ -12,15 +12,15 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     , uint32_t transactions_threads
     , uint32_t account_operation_threads
     , uint32_t pruning_tail_size
-    , bool vacuum_during_sync
+    , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
     , bool synchronous_mode) : app(app), _db_url(db_url), _synchronous_mode(synchronous_mode) {
     using namespace std::string_literals;
     ilog( "Starting reindexing dump to database with ${o} operations and ${t} transactions threads, synchronous_mode=${s}",
           ("o", operations_threads )("t", transactions_threads)("s", synchronous_mode) );
     _transactions_controller = transaction_controllers::build_own_transaction_controller( db_url, "reindex dumper", app );
     _end_massive_sync_processor = std::make_unique< end_massive_sync_processor >( db_url, app );
-    if ( vacuum_during_sync )
-      _vacuum = std::make_unique< massive_sync_vacuum >( db_url, app );
+    if ( insert_autovacuum )
+      _vacuum = std::make_unique< massive_sync_vacuum >( db_url, app, std::move( insert_autovacuum ) );
     constexpr auto ONE_THREAD_WRITERS_NUMBER = 4; // a thread for dumping blocks + a thread dumping multisignatures + a thread for accounts
     auto NUMBER_OF_PROCESSORS_THREADS = ONE_THREAD_WRITERS_NUMBER + operations_threads + transactions_threads + account_operation_threads;
     auto execute_end_massive_sync_callback = [this, pruning_tail_size](block_num_rendezvous_trigger::BLOCK_NUM _block_num ) {

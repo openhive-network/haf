@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -17,10 +18,53 @@ namespace appbase
 namespace hive { namespace plugins { namespace sql_serializer {
 
 /**
+ * Turns insert autovacuum of the tables hive.massive_sync_vacuums lists back on
+ * (hive.restore_insert_autovacuum_of_irreversible), without ever waiting more than a few seconds for one of their locks:
+ * a running VACUUM, ANALYZE or CREATE INDEX holds the lock its ALTER TABLE needs for as long as it runs, hours for
+ * the post-replay freeze or index builds of hafd.operations. A table whose lock is not granted within
+ * LOCK_TIMEOUT is logged as a warning naming the sessions holding it, and retried on a thread of its own every
+ * RETRY_INTERVAL until insert autovacuum of every table is back on.
+ */
+class insert_autovacuum_restorer
+{
+public:
+  /// How long each ALTER TABLE waits for its table's lock.
+  static constexpr std::chrono::milliseconds LOCK_TIMEOUT{ 3'000 };
+  static constexpr std::chrono::milliseconds RETRY_INTERVAL{ 30'000 };
+
+  insert_autovacuum_restorer( std::string db_url, appbase::application& app );
+  /// Stops the retries; a table they had not reset yet is reset at hived's next start.
+  ~insert_autovacuum_restorer();
+
+  insert_autovacuum_restorer( const insert_autovacuum_restorer& ) = delete;
+  insert_autovacuum_restorer& operator=( const insert_autovacuum_restorer& ) = delete;
+
+  /// Resets the tables that have insert autovacuum off, and returns whether all of them are reset. Those that are not
+  /// are left to the retries. Touches no table that has it on. A failure of the statement stops hived like hived's
+  /// other failed statements; a failed retry is logged and retried.
+  bool restore();
+  /// Stops the retries, waiting for one in progress, so they do not turn insert autovacuum back on behind a
+  /// massive sync that turns it off.
+  void stop_retrying();
+
+private:
+  void retry_until_restored();
+
+  const std::string _db_url;
+  appbase::application& _app;
+
+  std::mutex _mutex;
+  std::condition_variable _cv;
+  bool _stopping = false;
+  std::thread _thread;
+};
+
+/**
  * Vacuums the tables a massive sync fills (hive.massive_sync_vacuums) while their freshly written pages are
  * still in shared_buffers, so freezing them or marking them all-visible dirties pages that are already dirty
  * instead of writing them a second time. Insert autovacuum of these tables, which would reach the pages only
- * after they were written out, is off from construction until finish().
+ * after they were written out, is off from construction until finish(). A table whose lock is not granted within
+ * insert_autovacuum_restorer::LOCK_TIMEOUT at construction keeps its insert autovacuum; the passes vacuum it all the same.
  *
  * A pass runs on its own thread and connection each time the writers' committed batches have grown the tables
  * by 1/PASS_SPAN_FRACTION of shared_buffers since the last pass; a pass that is still running when more batches
@@ -37,8 +81,8 @@ public:
   // A pass's span is this fraction of shared_buffers, shared with the indexes and the other tables' pages.
   static constexpr int64_t PASS_SPAN_FRACTION = 4;
 
-  /// Turns insert autovacuum of the tables off and starts the vacuum thread.
-  massive_sync_vacuum( std::string db_url, appbase::application& app );
+  /// Stops restorer's retries, turns insert autovacuum of the tables off and starts the vacuum thread.
+  massive_sync_vacuum( std::string db_url, appbase::application& app, std::shared_ptr< insert_autovacuum_restorer > restorer );
   /// Cancels a pass in progress and stops the thread. Without finish(), insert autovacuum stays off
   /// until hived's next start restores it.
   ~massive_sync_vacuum();
@@ -50,8 +94,8 @@ public:
   void on_batch_dumped( uint32_t block_num );
 
   /// Stops the thread, runs a last pass over what the earlier ones left unless hived is shutting down,
-  /// and turns insert autovacuum back on. A failed last pass is logged and left to autovacuum; a failure to turn
-  /// insert autovacuum back on stops hived like hived's other failed statements.
+  /// and turns insert autovacuum back on with insert_autovacuum_restorer::restore(). A failed last pass is logged
+  /// and left to autovacuum.
   void finish();
 
 private:
@@ -63,6 +107,7 @@ private:
 
   const std::string _db_url;
   appbase::application& _app;
+  const std::shared_ptr< insert_autovacuum_restorer > _restorer;
 
   std::mutex _mutex;
   std::condition_variable _cv;
@@ -79,9 +124,5 @@ private:
 
   std::thread _thread;
 };
-
-/// Turns insert autovacuum of the tables hive.massive_sync_vacuums lists back on.
-/// hived calls it at start, as a massive sync that crashed or was killed leaves it off.
-void restore_insert_autovacuum_of_irreversible( const std::string& db_url, appbase::application& app );
 
 } } } // namespace hive::plugins::sql_serializer

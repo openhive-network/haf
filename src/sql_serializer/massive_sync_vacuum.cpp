@@ -16,14 +16,36 @@ namespace hive { namespace plugins { namespace sql_serializer {
 
 namespace {
 
-void exec_hived_api( const std::string& db_url, appbase::application& app, const std::string& query, const std::string& description )
+struct locked_table
 {
+  std::string table;
+  std::string lock_holders;
+};
+
+std::vector< locked_table > read_locked_tables( const pqxx::result& rows )
+{
+  std::vector< locked_table > tables;
+  for ( const auto& row : rows )
+    tables.push_back( { row[ "locked_table" ].as< std::string >(), row[ "lock_holders" ].as< std::string >() } );
+  return tables;
+}
+
+// A call of hive.disable/restore_insert_autovacuum_of_irreversible, which returns the tables it could not lock.
+std::string insert_autovacuum_query( const char* function )
+{
+  return std::string( "SELECT locked_table, lock_holders FROM hive." ) + function + "( '"
+    + std::to_string( insert_autovacuum_restorer::LOCK_TIMEOUT.count() ) + " ms'::INTERVAL )";
+}
+
+std::vector< locked_table > exec_hived_api( const std::string& db_url, appbase::application& app, const std::string& query, const std::string& description )
+{
+  std::vector< locked_table > locked;
   queries_commit_data_processor processor(
       db_url
     , description
     , "autovacuum"
-    , [&query]( const data_processor::data_chunk_ptr&, transaction_controllers::transaction& tx ) -> data_processor::data_processing_status {
-        tx.exec( query );
+    , [&query, &locked]( const data_processor::data_chunk_ptr&, transaction_controllers::transaction& tx ) -> data_processor::data_processing_status {
+        locked = read_locked_tables( tx.exec( query ) );
         return data_processor::data_processing_status();
       }
     , nullptr
@@ -31,6 +53,15 @@ void exec_hived_api( const std::string& db_url, appbase::application& app, const
   );
   processor.trigger( data_processor::data_chunk_ptr(), 0 );
   processor.join();
+  return locked;
+}
+
+void warn_not_restored( const std::vector< locked_table >& locked )
+{
+  for ( const auto& t : locked )
+    wlog( "Insert autovacuum of ${t} is still off: its lock was not granted within ${ms} ms, it is retried in ${r} s; held by ${h}",
+      ( "t", t.table )( "ms", insert_autovacuum_restorer::LOCK_TIMEOUT.count() )
+      ( "r", std::chrono::duration_cast< std::chrono::seconds >( insert_autovacuum_restorer::RETRY_INTERVAL ).count() )( "h", t.lock_holders ) );
 }
 
 // Waiting for a table lock holds back only the vacuum thread: the writers' COPY does not conflict with VACUUM.
@@ -39,16 +70,87 @@ constexpr std::chrono::milliseconds PASS_LOCK_TIMEOUT{ 10'000 };
 
 } // namespace
 
-void restore_insert_autovacuum_of_irreversible( const std::string& db_url, appbase::application& app )
-{
-  exec_hived_api( db_url, app, "SELECT hive.restore_insert_autovacuum_of_irreversible()", "Restore insert autovacuum of irreversible tables" );
-}
-
-massive_sync_vacuum::massive_sync_vacuum( std::string db_url, appbase::application& app )
+insert_autovacuum_restorer::insert_autovacuum_restorer( std::string db_url, appbase::application& app )
   : _db_url( std::move( db_url ) )
   , _app( app )
 {
-  exec_hived_api( _db_url, _app, "SELECT hive.disable_insert_autovacuum_of_irreversible()", "Disable insert autovacuum of irreversible tables" );
+}
+
+insert_autovacuum_restorer::~insert_autovacuum_restorer()
+{
+  stop_retrying();
+}
+
+bool insert_autovacuum_restorer::restore()
+{
+  stop_retrying();
+  const auto locked = exec_hived_api( _db_url, _app, insert_autovacuum_query( "restore_insert_autovacuum_of_irreversible" ), "Restore insert autovacuum of irreversible tables" );
+  if ( locked.empty() )
+    return true;
+
+  warn_not_restored( locked );
+  {
+    std::lock_guard< std::mutex > lock( _mutex );
+    _stopping = false;
+  }
+  _thread = std::thread( [this]{ retry_until_restored(); } );
+  return false;
+}
+
+void insert_autovacuum_restorer::stop_retrying()
+{
+  {
+    std::lock_guard< std::mutex > lock( _mutex );
+    _stopping = true;
+  }
+  _cv.notify_one();
+  if ( _thread.joinable() )
+    _thread.join();
+}
+
+void insert_autovacuum_restorer::retry_until_restored()
+{
+  fc::set_thread_name( "sql[autovac]" );
+  fc::thread::current().set_name( "sql[autovac]" );
+  for ( ;; )
+  {
+    {
+      std::unique_lock< std::mutex > lock( _mutex );
+      if ( _cv.wait_for( lock, RETRY_INTERVAL, [this]{ return _stopping; } ) )
+        return;
+    }
+
+    try
+    {
+      pqxx::connection conn( _db_url );
+      pqxx::work tx( conn );
+      const auto locked = read_locked_tables( tx.exec( insert_autovacuum_query( "restore_insert_autovacuum_of_irreversible" ) ) );
+      tx.commit();
+      if ( locked.empty() )
+      {
+        ilog( "Insert autovacuum of the irreversible tables is back on" );
+        return;
+      }
+      warn_not_restored( locked );
+    }
+    catch ( const std::exception& e )
+    {
+      elog( "Turning insert autovacuum of the irreversible tables back on failed: ${e}; it is retried in ${r} s",
+        ( "e", e.what() )( "r", std::chrono::duration_cast< std::chrono::seconds >( RETRY_INTERVAL ).count() ) );
+    }
+  }
+}
+
+massive_sync_vacuum::massive_sync_vacuum( std::string db_url, appbase::application& app, std::shared_ptr< insert_autovacuum_restorer > restorer )
+  : _db_url( std::move( db_url ) )
+  , _app( app )
+  , _restorer( std::move( restorer ) )
+{
+  _restorer->stop_retrying();
+  const auto locked = exec_hived_api( _db_url, _app, insert_autovacuum_query( "disable_insert_autovacuum_of_irreversible" ), "Disable insert autovacuum of irreversible tables" );
+  for ( const auto& t : locked )
+    wlog( "Insert autovacuum of ${t} stays on during this massive sync: its lock was not granted within ${ms} ms; held by ${h}",
+      ( "t", t.table )( "ms", insert_autovacuum_restorer::LOCK_TIMEOUT.count() )( "h", t.lock_holders ) );
   ilog( "Insert autovacuum of the irreversible tables is off: hived vacuums them itself during the massive sync" );
   _thread = std::thread( [this]{ run(); } );
 }
@@ -86,8 +188,8 @@ void massive_sync_vacuum::finish()
     drop_connection();
   }
 
-  restore_insert_autovacuum_of_irreversible( _db_url, _app );
-  ilog( "Insert autovacuum of the irreversible tables is back on" );
+  if ( _restorer->restore() )
+    ilog( "Insert autovacuum of the irreversible tables is back on" );
 }
 
 void massive_sync_vacuum::stop()
