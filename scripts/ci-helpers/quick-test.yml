@@ -127,6 +127,7 @@
   tags:
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 # Quick test version of dead_app_auto_detach
 .quick_dead_app_auto_detach:
@@ -155,6 +156,7 @@
   tags:
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST
 
 # Quick test version of start_haf_as_service
 .quick_start_haf_as_service:
@@ -190,3 +192,4 @@
   tags:
     - data-cache-storage
     - fast
+    - $RUNNER_TRUST

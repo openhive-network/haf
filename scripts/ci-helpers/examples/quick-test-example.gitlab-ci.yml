@@ -25,6 +25,16 @@
 # - Runs in ~2-5 minutes instead of ~60+ minutes
 #
 
+workflow:
+  rules:
+    # Protected refs run only on trusted runners, other refs only on untrusted ones
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        RUNNER_TRUST: trusted
+    - when: always
+      variables:
+        RUNNER_TRUST: untrusted
+
 stages:
   - build_and_test_phase_1
   - build_and_test_phase_2
@@ -109,3 +119,4 @@ dead_app_auto_detach:
 #   tags:
 #     - data-cache-storage
 #     - fast
+#     - $RUNNER_TRUST
