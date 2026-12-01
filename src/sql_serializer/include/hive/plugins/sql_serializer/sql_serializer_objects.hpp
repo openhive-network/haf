@@ -13,6 +13,7 @@
 #include <boost/thread/sync_queue.hpp>
 #include <boost/multi_index_container.hpp>
 #include <boost/multi_index/ordered_index.hpp>
+#include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/mem_fun.hpp>
 #include <boost/multi_index/tag.hpp>
 
@@ -290,11 +291,25 @@ namespace hive
       };
       typedef chainbase::oid_ref< account_ops_seq_object > account_ops_seq_id_type;
 
+      struct by_id_hash;
+
+      // Ids are dense (they are account ids), so the identity spreads them evenly over the prime bucket count
+      struct account_ops_seq_id_hash
+      {
+        size_t operator()( const account_ops_seq_object::id_type& id ) const { return id.get_value(); }
+      };
+
+      // accounts_collector looks a counter up by id once per impacted account of every operation, so it goes
+      // through the hashed index; by_id stays the ordered primary index chainbase's snapshot dumper iterates.
+      // Neither key changes when an operation is counted, so modify() re-indexes neither of them.
       typedef boost::multi_index_container<
         account_ops_seq_object,
         boost::multi_index::indexed_by<
           boost::multi_index::ordered_unique< boost::multi_index::tag< hive::chain::by_id >,
-            boost::multi_index::const_mem_fun< account_ops_seq_object, account_ops_seq_object::id_type, &account_ops_seq_object::get_id > >
+            boost::multi_index::const_mem_fun< account_ops_seq_object, account_ops_seq_object::id_type, &account_ops_seq_object::get_id > >,
+          boost::multi_index::hashed_unique< boost::multi_index::tag< by_id_hash >,
+            boost::multi_index::const_mem_fun< account_ops_seq_object, account_ops_seq_object::id_type, &account_ops_seq_object::get_id >,
+            account_ops_seq_id_hash >
           >,
         chainbase::allocator< account_ops_seq_object >
       > account_ops_seq_index;
