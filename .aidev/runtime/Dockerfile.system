@@ -4,12 +4,13 @@
 # beforehand. AIDEV runs a suite container with no network, so nothing can be
 # installed when the suite runs, as CI's run_haf_system_tests.sh does.
 #
-# Base: hive/haf/testnet:697e0eb2 — the CI testnet image (BUILD_HIVE_TESTNET=ON)
-# of develop 697e0eb2, whose hived includes #433's (ef751b46d) and #468's
-# (38d223ea) sql_serializer fixes and #482's (82cb0222) and #484's (c7da9ae5)
-# hafd.contexts compactor. It is newer than the
-# mainnet base in Dockerfile (develop 46558ea2e); re-pin both together when the
-# mainnet base next follows develop.
+# Base: hive/haf/testnet:af18c3a1 — the CI testnet image (BUILD_HIVE_TESTNET=ON)
+# of aidev/integration af18c3a1 (built in pipeline 188451), whose hived includes
+# #433's (ef751b46d) and #468's (38d223ea) sql_serializer fixes, #482's (82cb0222)
+# and #484's (c7da9ae5) hafd.contexts compactor, and #550's (b8f78b19)
+# --psql-massive-sync-vacuum with #552's (af18c3a1) lock-bounded autovacuum ALTERs.
+# develop does not have af18c3a1 yet. The mainnet base in Dockerfile is the same
+# commit's; re-pin both together.
 #
 # The venv holds haf-local-tools' locked dependencies, not haf_local_tools
 # itself: the suite imports that from the candidate's tree (PYTHONPATH). The lock
@@ -19,7 +20,7 @@
 # import, which the suite's uid could not write. Build with
 # `.aidev/runtime/build.sh --system`; the context is haf-local-tools'
 # pyproject.toml and poetry.lock.
-FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:f00c557121e1483282e3d6b29c23b18a93d476dd745e5c9fe1e42c8569a2cfef
+FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:1d4350ec227506bb6fb70e927f2d3c7e3a81db099f0134f98fa8dcce56e6fdbc
 
 USER root
 COPY pyproject.toml poetry.lock /tmp/haf-local-tools/
