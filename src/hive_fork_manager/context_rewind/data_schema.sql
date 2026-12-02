@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS hafd.contexts(
     -- the application is finalizing its sync (see hive.app_set_finalizing): hived does not start
     -- a CREATE INDEX CONCURRENTLY of a registered index meanwhile
     is_finalizing BOOL NOT NULL DEFAULT FALSE,
+    -- during a massive sync hived pauses dumping blocks while the context trails the committed head by more
+    -- than this many blocks (see hive.app_set_massive_sync_pacing); NULL: not registered
+    massive_sync_max_lead INTEGER,
     CONSTRAINT pk_hive_contexts PRIMARY KEY( id ),
     CONSTRAINT uq_hive_context_name UNIQUE ( name )
 );

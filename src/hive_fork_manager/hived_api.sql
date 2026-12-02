@@ -851,6 +851,27 @@ BEGIN
 END;
 $BODY$;
 
+-- The contexts hived paces a massive sync for (hive.app_set_massive_sync_pacing): registered, attached and not in
+-- their live stage, with the head committed by hive.end_massive_sync, the furthest behind first.
+CREATE OR REPLACE FUNCTION hive.massive_sync_pacing_contexts()
+    RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER )
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+BEGIN
+    RETURN QUERY
+    SELECT ctx.name::TEXT, ctx.current_block_num, ctx.massive_sync_max_lead, hs.head_block
+    FROM hafd.contexts ctx
+    JOIN hafd.contexts_attachment hca ON hca.context_id = ctx.id
+    CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
+    WHERE ctx.massive_sync_max_lead > 0
+      AND hca.is_attached
+      AND ( (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage() )
+    ORDER BY ctx.current_block_num, ctx.name;
+END;
+$BODY$;
+
 -- The missing indexes of the irreversible tables that hived's index monitor builds with
 -- CREATE INDEX CONCURRENTLY, except on a table where such a build is in progress.
 -- deferred_by names the finalizing contexts (hive.finalizing_contexts) the build of a row waits for;

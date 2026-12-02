@@ -534,6 +534,13 @@ BEGIN
         ALTER TABLE hafd.contexts ADD COLUMN is_finalizing BOOL NOT NULL DEFAULT FALSE;
     END IF;
 
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'hafd' AND table_name = 'contexts' AND column_name = 'massive_sync_max_lead'
+    ) THEN
+        ALTER TABLE hafd.contexts ADD COLUMN massive_sync_max_lead INTEGER;
+    END IF;
+
     -- Existing rows count as registered at the update, so a pending build is deferred at most from then.
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns

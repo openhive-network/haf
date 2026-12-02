@@ -13,6 +13,7 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     , uint32_t account_operation_threads
     , uint32_t pruning_tail_size
     , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
+    , massive_sync_pacing::settings pacing_settings
     , bool synchronous_mode) : app(app), _db_url(db_url), _synchronous_mode(synchronous_mode) {
     using namespace std::string_literals;
     ilog( "Starting reindexing dump to database with ${o} operations and ${t} transactions threads, synchronous_mode=${s}",
@@ -21,6 +22,8 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     _end_massive_sync_processor = std::make_unique< end_massive_sync_processor >( db_url, app );
     if ( insert_autovacuum )
       _vacuum = std::make_unique< massive_sync_vacuum >( db_url, app, std::move( insert_autovacuum ) );
+    if ( pacing_settings.enabled )
+      _pacing = std::make_unique< massive_sync_pacing >( db_url, app, pacing_settings );
     constexpr auto ONE_THREAD_WRITERS_NUMBER = 4; // a thread for dumping blocks + a thread dumping multisignatures + a thread for accounts
     auto NUMBER_OF_PROCESSORS_THREADS = ONE_THREAD_WRITERS_NUMBER + operations_threads + transactions_threads + account_operation_threads;
     auto execute_end_massive_sync_callback = [this, pruning_tail_size](block_num_rendezvous_trigger::BLOCK_NUM _block_num ) {
@@ -28,6 +31,8 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
           _end_massive_sync_processor->trigger_block_number(_block_num);
           if ( _vacuum )
             _vacuum->on_batch_dumped( _block_num );
+          if ( _pacing )
+            _pacing->on_batch_dumped( _block_num );
       }
     };
 
@@ -57,6 +62,9 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
   }
 
   void reindex_data_dumper::trigger_data_flush( cached_data_t& cached_data, int last_block_num ) {
+    if ( _pacing )
+      _pacing->wait_for_registered_contexts();
+
     if ( _synchronous_mode ) {
       trigger_synchronous_flush( cached_data, last_block_num );
       return;
@@ -125,6 +133,8 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
       _end_massive_sync_processor->trigger_block_number( static_cast<uint32_t>(last_block_num) );
       if ( _vacuum )
         _vacuum->on_batch_dumped( static_cast<uint32_t>(last_block_num) );
+      if ( _pacing )
+        _pacing->on_batch_dumped( static_cast<uint32_t>(last_block_num) );
     }
   }
 
