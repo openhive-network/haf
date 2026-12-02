@@ -421,12 +421,15 @@ $BODY$
 ;
 
 -- The sessions holding a lock on _table that ALTER TABLE ... SET/RESET ( reloption ), which takes SHARE UPDATE EXCLUSIVE,
--- waits for. Each is given by its pid, backend type, lock mode and query; PostgreSQL shows the query of another role's
--- session only to a superuser or a member of pg_read_all_stats. NULL when there is none.
+-- waits for. Each is given by its pid, backend type, lock mode and query. NULL when there is none.
+-- SECURITY DEFINER: PostgreSQL shows the backend type and query of another role's session only to a superuser or a
+-- member of pg_read_all_stats, which the owner (haf_admin) is and hived's role is not.
 CREATE OR REPLACE FUNCTION hive.share_update_exclusive_lock_holders( _table REGCLASS )
     RETURNS TEXT
     LANGUAGE sql
     STABLE
+    SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
 AS
 $BODY$
     SELECT string_agg( format( 'pid %s (%s, %s): %s', a.pid, a.backend_type, l.mode, a.query ), '; ' ORDER BY a.pid )
