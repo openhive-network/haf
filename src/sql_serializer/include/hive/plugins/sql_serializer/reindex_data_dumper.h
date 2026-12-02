@@ -9,6 +9,7 @@
 
 #include <hive/plugins/sql_serializer/end_massive_sync_processor.hpp>
 #include <hive/plugins/sql_serializer/massive_sync_vacuum.hpp>
+#include <hive/plugins/sql_serializer/massive_sync_pacing.hpp>
 #include <hive/plugins/sql_serializer/cached_data.h>
 
 #include <memory>
@@ -26,6 +27,7 @@ namespace hive::plugins::sql_serializer {
       , uint32_t account_operation_threads
       , uint32_t pruning_tail_size
       , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
+      , massive_sync_pacing::settings pacing_settings
       , bool synchronous_mode = false
     );
 
@@ -82,6 +84,8 @@ namespace hive::plugins::sql_serializer {
 
     /// null when psql-massive-sync-vacuum is off (insert_autovacuum null); declared before the writers, whose rendezvous calls it, so it outlives them
     std::unique_ptr< massive_sync_vacuum > _vacuum;
+    /// null when psql-massive-sync-pacing is off; declared before the writers, whose rendezvous calls it, so it outlives them
+    std::unique_ptr< massive_sync_pacing > _pacing;
 
     std::unique_ptr< block_data_container_t_writer > _block_writer;
     std::unique_ptr< transaction_data_container_t_writer > _transaction_writer;

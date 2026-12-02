@@ -935,6 +935,49 @@ BEGIN
 END
 $BODY$;
 
+--- Asks hived not to leave the context behind during a massive sync (replay or P2P sync): while the context is
+--- attached, not in its live stage and trails the head committed by hive.end_massive_sync by more than
+--- _max_lead_blocks blocks, hived pauses dumping new blocks, and resumes once the context is within 75% of it.
+--- See psql-massive-sync-pacing in src/sql_serializer/README.md. NULL or 0 clears the registration.
+--- Only a role that may act as the context's owner can change it.
+CREATE OR REPLACE FUNCTION hive.app_set_massive_sync_pacing( _context hafd.context_name, _max_lead_blocks INTEGER )
+    RETURNS void
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __owner NAME;
+BEGIN
+    IF _max_lead_blocks < 0 THEN
+        RAISE EXCEPTION 'The maximum lead of context % must not be negative, got %', _context, _max_lead_blocks;
+    END IF;
+
+    SELECT hc.owner INTO __owner FROM hafd.contexts hc WHERE hc.name = _context;
+    IF __owner IS NULL THEN
+        RAISE EXCEPTION 'Context % does not exist', _context;
+    END IF;
+    IF NOT hive.can_impersonate( current_user, __owner ) THEN
+        RAISE EXCEPTION 'User % is not an owner of context % and cannot change its massive sync pacing', current_user, _context;
+    END IF;
+
+    UPDATE hafd.contexts
+    SET massive_sync_max_lead = NULLIF( _max_lead_blocks, 0 )
+    WHERE name = _context;
+END
+$BODY$;
+
+CREATE OR REPLACE FUNCTION hive.app_clear_massive_sync_pacing( _context hafd.context_name )
+    RETURNS void
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+BEGIN
+    PERFORM hive.app_set_massive_sync_pacing( _context, NULL );
+END
+$BODY$;
+
 CREATE OR REPLACE FUNCTION hive.app_check_contexts_synchronized( _contexts hive.contexts_group )
     RETURNS VOID
     LANGUAGE plpgsql

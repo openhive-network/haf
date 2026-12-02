@@ -35,6 +35,7 @@ ADD_LIBRARY(
     write_ahead_log.cpp
     vacuum_cleaner.cpp
     massive_sync_vacuum.cpp
+    massive_sync_pacing.cpp
     contexts_compactor.cpp
     ${HEADERS}
 )

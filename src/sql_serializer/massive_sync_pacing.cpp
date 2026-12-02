@@ -1,0 +1,167 @@
+#include <hive/plugins/sql_serializer/massive_sync_pacing.hpp>
+
+#include <appbase/application.hpp>
+
+#include <fc/log/logger.hpp>
+
+#include <iterator>
+#include <thread>
+
+namespace hive { namespace plugins { namespace sql_serializer {
+
+massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::application& app, settings pacing_settings )
+  : _db_url( std::move( db_url ) )
+  , _app( app )
+  , _settings( pacing_settings )
+{
+  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind; a context holding a pause for ${s} s is ignored",
+    ( "s", _settings.max_pause.count() ) );
+}
+
+void massive_sync_pacing::on_batch_dumped( uint32_t block_num )
+{
+  _dumped_block_num.store( block_num );
+}
+
+void massive_sync_pacing::wait_for_registered_contexts()
+{
+  const uint32_t dumped_block_num = _dumped_block_num.load();
+  if ( dumped_block_num == _checked_block_num )
+    return;
+  _checked_block_num = dumped_block_num;
+
+  std::vector< context_lag > lags;
+  for ( ;; )
+  {
+    if ( !read_lags( lags ) )
+    {
+      if ( _paused )
+        log_pause_end( lags, "ended: the registered contexts could not be read" );
+      _holding_since.clear();
+      return;
+    }
+
+    const auto now = fc::time_point::now();
+    const auto holding = holding_contexts( lags, now );
+    if ( holding.empty() )
+    {
+      if ( _paused )
+        log_pause_end( lags, "resumed" );
+      return;
+    }
+
+    if ( !_paused )
+    {
+      _paused = true;
+      _pause_start = now;
+      _pause_cause = holding.front();
+      ilog( "Massive sync pacing pauses block dumping: context ${c} at block ${b} is ${l} blocks behind HAF's head ${h}, more than its max lead ${m}; dumping resumes once it is within ${w}",
+        ( "c", _pause_cause.name )( "b", _pause_cause.current_block_num )( "l", _pause_cause.lead() )( "h", _pause_cause.head )
+        ( "m", _pause_cause.max_lead )( "w", _pause_cause.low_watermark() ) );
+    }
+
+    std::this_thread::sleep_for( POLL_INTERVAL );
+    if ( _app.is_interrupt_request() )
+    {
+      log_pause_end( lags, "ended by shutdown" );
+      return;
+    }
+  }
+}
+
+bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
+{
+  lags.clear();
+  try
+  {
+    if ( !_conn )
+      _conn = std::make_unique< pqxx::connection >( _db_url );
+    pqxx::nontransaction tx( *_conn );
+    for ( const auto& row : tx.exec( "SELECT name, current_block_num, max_lead_blocks, head_block FROM hive.massive_sync_pacing_contexts()" ) )
+      lags.push_back( {
+          row[ "name" ].as< std::string >()
+        , row[ "current_block_num" ].as< int64_t >()
+        , row[ "max_lead_blocks" ].as< int64_t >()
+        , row[ "head_block" ].as< int64_t >()
+      } );
+  }
+  catch ( const pqxx::failure& e )
+  {
+    _conn.reset();
+    lags.clear();
+    if ( !_reading_failed )
+      wlog( "Massive sync pacing could not read the registered contexts: ${e}; block dumping goes on unpaced until they can be read", ( "e", e.what() ) );
+    _reading_failed = true;
+    return false;
+  }
+
+  if ( _reading_failed )
+    ilog( "Massive sync pacing reads the registered contexts again" );
+  _reading_failed = false;
+  return true;
+}
+
+std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_contexts( const std::vector< context_lag >& lags, fc::time_point now )
+{
+  std::vector< context_lag > holding;
+  std::map< std::string, fc::time_point > holding_since;
+  std::set< std::string > listed;
+
+  for ( const auto& lag : lags )
+  {
+    listed.insert( lag.name );
+
+    if ( _ignored.count( lag.name ) )
+    {
+      if ( lag.lead() <= lag.low_watermark() )
+      {
+        _ignored.erase( lag.name );
+        ilog( "Massive sync pacing paces context ${c} again: at block ${b} it is within ${w} blocks of HAF's head ${h}",
+          ( "c", lag.name )( "b", lag.current_block_num )( "w", lag.low_watermark() )( "h", lag.head ) );
+      }
+      continue;
+    }
+
+    // hysteresis: a context starts holding above its max lead and stops at its low watermark
+    const auto was_holding = _holding_since.find( lag.name );
+    const bool holds = was_holding != _holding_since.end() ? lag.lead() > lag.low_watermark() : lag.lead() > lag.max_lead;
+    if ( !holds )
+      continue;
+
+    const fc::time_point since = was_holding != _holding_since.end() ? was_holding->second : now;
+    if ( now - since >= fc::seconds( _settings.max_pause.count() ) )
+    {
+      wlog( "Massive sync pacing ignores context ${c}: it has held block dumping for ${t} s at block ${b}, ${l} blocks behind HAF's head ${h} (max lead ${m}); it is paced again once within ${w} blocks",
+        ( "c", lag.name )( "t", ( now - since ).to_seconds() )( "b", lag.current_block_num )( "l", lag.lead() )( "h", lag.head )
+        ( "m", lag.max_lead )( "w", lag.low_watermark() ) );
+      _ignored.insert( lag.name );
+      continue;
+    }
+
+    holding_since.emplace( lag.name, since );
+    holding.push_back( lag );
+  }
+
+  // a context no longer registered, attached or syncing is forgotten
+  for ( auto it = _ignored.begin(); it != _ignored.end(); )
+    it = listed.count( *it ) ? std::next( it ) : _ignored.erase( it );
+
+  _holding_since = std::move( holding_since );
+  return holding;
+}
+
+void massive_sync_pacing::log_pause_end( const std::vector< context_lag >& lags, const char* how )
+{
+  context_lag cause = _pause_cause;
+  for ( const auto& lag : lags )
+    if ( lag.name == cause.name )
+      cause = lag;
+
+  ilog( "PROFILE: Massive sync pacing paused block dumping for ${t} s, ${how}: context ${c} was at block ${b0}, ${l0} blocks behind HAF's head ${h0} (max lead ${m}), and is at block ${b}, HAF's head ${h}",
+    ( "t", ( fc::time_point::now() - _pause_start ).count() / 1'000'000.0 )( "how", how )
+    ( "c", _pause_cause.name )( "b0", _pause_cause.current_block_num )( "l0", _pause_cause.lead() )( "h0", _pause_cause.head )
+    ( "m", _pause_cause.max_lead )( "b", cause.current_block_num )( "h", cause.head ) );
+  _paused = false;
+}
+
+} } } // namespace hive::plugins::sql_serializer

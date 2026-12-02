@@ -976,6 +976,10 @@ Marks a block as irreversible
 After finishing a massive push of blocks, hived will invoke this method to schedule a MASSIVE_SYNC event. The parameter `_block_num`
 is the last massively synced block - head or irreversible blocks.
 
+#### hive.massive_sync_pacing_contexts()
+The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): registered, attached and not in their `live` stage,
+each with its `current_block_num`, `max_lead_blocks` and the `head_block` committed by `hive.end_massive_sync`.
+
 #### hive.disable_indexes_of_irreversible( _policy )
 There are some indexes created by the extension on irreversible block data. Those indexes may slow down massive dumps of blocks data by hived. This function drops and saves description of indexes and FK constraints created on irreversible blocks table. Hived will use this function before starting massive sync of blocks.
 `_policy` is hived's `psql-massive-index-policy`: `'drop-all'` (default) drops every index, `'keep-monotonic'` only those with `massive_sync_class = 'defer'` in `hafd.indexes_constraints`.
@@ -1095,6 +1099,18 @@ Sets given context as forking - means process also reversible data and rewind th
 
 #### hive.app_context_set_forking( _array_of_contexts )
 Equivalent of 'hive.app_context_set_forking' for a group of contexts.
+
+#### hive.app_set_massive_sync_pacing( _context, _max_lead_blocks )
+Asks `hived` not to leave the context behind during a massive sync (replay or P2P sync), stored in `hafd.contexts.massive_sync_max_lead`.
+While the context is attached, not in its `live` stage, and trails the head committed by `hive.end_massive_sync` by more than
+`_max_lead_blocks`, `hived` pauses dumping new blocks, which also stops its block application, and resumes once the context is within
+75% of `_max_lead_blocks`. A context that holds the pause for `psql-massive-sync-pacing-max-pause` seconds (default 1800) is ignored
+until it is back within 75%, so a stopped application cannot stall `hived`. Live sync is never paced, and `psql-massive-sync-pacing=false`
+ignores every registration (see src/sql_serializer/README.md). `NULL` or `0` clears the registration; a negative value raises.
+Only a role that may act as the context's owner can call it. Nothing is registered by default. Example: `SELECT hive.app_set_massive_sync_pacing( 'hivemind_app', 3000000 );`
+
+#### hive.app_clear_massive_sync_pacing( _context )
+Clears the registration made with `hive.app_set_massive_sync_pacing`; `hived` stops pacing for the context at its next check.
 
 #### hive.app_state_provider_import( state_provider, context )
 Imports state provider into contexts - the state provider tables are created and registered in `hafd.state_providers_registered` table.
