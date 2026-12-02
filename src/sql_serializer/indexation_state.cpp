@@ -186,7 +186,7 @@ indexation_state::indexation_state(
   , uint32_t index_monitor_retry_budget_seconds
   , massive_index_policy index_policy
   , index_build_deferral build_deferral
-  , bool vacuum_during_massive_sync
+  , massive_sync_vacuum::settings vacuum_settings
   , massive_sync_pacing::settings pacing_settings
 )
   : _main_plugin( main_plugin )
@@ -201,7 +201,8 @@ indexation_state::indexation_state(
   , _psql_pruning_tail_size( pruning_tail_size )
   , _psql_wal_queue_depth( wal_queue_depth )
   , _lite_mode( lite_mode )
-  , _insert_autovacuum( vacuum_during_massive_sync ? std::make_shared< insert_autovacuum_restorer >( db_url, app ) : nullptr )
+  , _insert_autovacuum( vacuum_settings.enabled ? std::make_shared< insert_autovacuum_restorer >( db_url, app ) : nullptr )
+  , _massive_sync_vacuum( vacuum_settings )
   , _massive_sync_pacing( pacing_settings )
   , _irreversible_block_num( NO_IRREVERSIBLE_BLOCK )
   , _indexes_controler( db_url, psql_index_threshold, index_monitor_retry_budget_seconds, index_policy, build_deferral, app )
@@ -437,6 +438,7 @@ indexation_state::update_state(
           , _psql_account_operations_threads_number
           , _psql_pruning_tail_size
           , _insert_autovacuum
+          , _massive_sync_vacuum
           , _massive_sync_pacing
           , use_synchronous_mode
         );
@@ -479,6 +481,7 @@ indexation_state::update_state(
           , _psql_account_operations_threads_number
           , _psql_pruning_tail_size
           , _insert_autovacuum
+          , _massive_sync_vacuum
           , _massive_sync_pacing
           , use_synchronous_mode
         );

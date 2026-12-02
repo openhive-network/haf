@@ -141,10 +141,11 @@ void insert_autovacuum_restorer::retry_until_restored()
   }
 }
 
-massive_sync_vacuum::massive_sync_vacuum( std::string db_url, appbase::application& app, std::shared_ptr< insert_autovacuum_restorer > restorer )
+massive_sync_vacuum::massive_sync_vacuum( std::string db_url, appbase::application& app, std::shared_ptr< insert_autovacuum_restorer > restorer, settings vacuum_settings )
   : _db_url( std::move( db_url ) )
   , _app( app )
   , _restorer( std::move( restorer ) )
+  , _settings( vacuum_settings )
 {
   _restorer->stop_retrying();
   const auto locked = exec_hived_api( _db_url, _app, insert_autovacuum_query( "disable_insert_autovacuum_of_irreversible" ), "Disable insert autovacuum of irreversible tables" );
@@ -270,12 +271,19 @@ void massive_sync_vacuum::vacuum( uint32_t block_num, bool whatever_the_span )
 
   if ( _span_pages == 0 )
   {
-    const pqxx::row settings = tx.exec(
+    const pqxx::row pg_settings = tx.exec(
       "SELECT pg_size_bytes( current_setting( 'shared_buffers' ) ) AS shared_buffers, current_setting( 'block_size' )::BIGINT AS block_size"
     )[ 0 ];
-    _block_size = settings[ "block_size" ].as< int64_t >();
-    _span_pages = settings[ "shared_buffers" ].as< int64_t >() / _block_size / PASS_SPAN_FRACTION;
-    ilog( "Massive sync vacuum passes run every ${p} pages (${mb} MB) the tables grow", ( "p", _span_pages )( "mb", _span_pages * _block_size / ( 1024 * 1024 ) ) );
+    _block_size = pg_settings[ "block_size" ].as< int64_t >();
+    constexpr int64_t MB = 1024 * 1024;
+    // A set span is a whole number of MB, so at least 1 MB.
+    if ( _settings.span_mb > 0 )
+      _span_pages = _settings.span_mb * MB / _block_size;
+    else
+      _span_pages = pg_settings[ "shared_buffers" ].as< int64_t >() / _block_size / PASS_SPAN_FRACTION;
+    ilog( "Massive sync vacuum passes run every ${p} pages (${mb} MB) the tables grow, ${src}",
+      ( "p", _span_pages )( "mb", _span_pages * _block_size / MB )
+      ( "src", _settings.span_mb > 0 ? "span set by psql-massive-sync-vacuum-span-mb" : "span taken from shared_buffers" ) );
   }
 
   std::vector< std::string > commands;

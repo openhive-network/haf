@@ -27,6 +27,7 @@ namespace hive::plugins::sql_serializer {
       , uint32_t account_operation_threads
       , uint32_t pruning_tail_size
       , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
+      , massive_sync_vacuum::settings vacuum_settings
       , massive_sync_pacing::settings pacing_settings
       , bool synchronous_mode = false
     );
