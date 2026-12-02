@@ -976,8 +976,13 @@ Marks a block as irreversible
 After finishing a massive push of blocks, hived will invoke this method to schedule a MASSIVE_SYNC event. The parameter `_block_num`
 is the last massively synced block - head or irreversible blocks.
 
+#### hive.massive_sync_contexts()
+The contexts a massive sync leaves behind: attached and not in their `live` stage, the furthest behind first, each with its
+`current_block_num`, the `max_lead_blocks` registered with `hive.app_set_massive_sync_pacing` (NULL when not registered) and the
+`head_block` committed by `hive.end_massive_sync`. `hived` paces and logs the spread of a massive sync from it.
+
 #### hive.massive_sync_pacing_contexts()
-The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): registered, attached and not in their `live` stage,
+The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): those of `hive.massive_sync_contexts()` that registered a maximum lead,
 each with its `current_block_num`, `max_lead_blocks` and the `head_block` committed by `hive.end_massive_sync`.
 
 #### hive.disable_indexes_of_irreversible( _policy )

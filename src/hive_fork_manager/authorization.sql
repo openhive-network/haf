@@ -293,6 +293,7 @@ GRANT EXECUTE ON FUNCTION
     , hive.are_any_indexes_missing()
     , hive.finalizing_contexts( _head_distance INTEGER )
     , hive.missing_index_builds( _head_distance INTEGER, _max_deferral INTERVAL )
+    , hive.massive_sync_contexts()
     , hive.massive_sync_pacing_contexts()
     , hive.are_indexes_restored()
     , hive.are_fk_dropped()

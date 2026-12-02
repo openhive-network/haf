@@ -851,8 +851,29 @@ BEGIN
 END;
 $BODY$;
 
--- The contexts hived paces a massive sync for (hive.app_set_massive_sync_pacing): registered, attached and not in
--- their live stage, with the head committed by hive.end_massive_sync, the furthest behind first.
+-- The contexts a massive sync leaves behind: attached and not in their live stage, with the maximum lead each
+-- registered with hive.app_set_massive_sync_pacing (NULL when not registered) and the head committed by
+-- hive.end_massive_sync, the furthest behind first.
+CREATE OR REPLACE FUNCTION hive.massive_sync_contexts()
+    RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER )
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+BEGIN
+    RETURN QUERY
+    SELECT ctx.name::TEXT, ctx.current_block_num, NULLIF( ctx.massive_sync_max_lead, 0 ), hs.head_block
+    FROM hafd.contexts ctx
+    JOIN hafd.contexts_attachment hca ON hca.context_id = ctx.id
+    CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
+    WHERE hca.is_attached
+      AND ( (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage() )
+    ORDER BY ctx.current_block_num, ctx.name;
+END;
+$BODY$;
+
+-- The contexts hived paces a massive sync for (hive.app_set_massive_sync_pacing): those of
+-- hive.massive_sync_contexts() that registered a maximum lead.
 CREATE OR REPLACE FUNCTION hive.massive_sync_pacing_contexts()
     RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER )
     LANGUAGE plpgsql
@@ -861,14 +882,10 @@ AS
 $BODY$
 BEGIN
     RETURN QUERY
-    SELECT ctx.name::TEXT, ctx.current_block_num, ctx.massive_sync_max_lead, hs.head_block
-    FROM hafd.contexts ctx
-    JOIN hafd.contexts_attachment hca ON hca.context_id = ctx.id
-    CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
-    WHERE ctx.massive_sync_max_lead > 0
-      AND hca.is_attached
-      AND ( (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage() )
-    ORDER BY ctx.current_block_num, ctx.name;
+    SELECT c.name, c.current_block_num, c.max_lead_blocks, c.head_block
+    FROM hive.massive_sync_contexts() c
+    WHERE c.max_lead_blocks > 0
+    ORDER BY c.current_block_num, c.name;
 END;
 $BODY$;
 
