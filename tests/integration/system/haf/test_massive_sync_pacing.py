@@ -18,15 +18,18 @@ from haf_local_tools.system.haf import (
     create_and_run_init_node_with_retry,
 )
 
-GENERATED_BLOCKS = 10_000
+GENERATED_BLOCKS = 30_000
 GENERATE_CHUNK = 1_000
 # Fewer irreversible blocks would leave too few replay batches for the lead to exceed the bound below without pacing.
-MIN_REPLAYED_BLOCKS = 8_000
+MIN_REPLAYED_BLOCKS = 24_000
 MAX_LEAD = 2_000
-# The replay flushes every 1000 blocks; the lead is read against the head committed by hive.end_massive_sync, whose
-# processor queues up to 3 batches behind the writers, so the head can pass the maximum lead by that many batches more.
+# The replay flushes every 1000 blocks, and the lead is read against the head committed by hive.end_massive_sync. A
+# pause holds back only the batch about to be dispatched: the writers (each one batch in work and 2 queued) and the
+# end_massive_sync processor behind them (the same) still commit the 6 batches they hold. One more batch is dispatched
+# after the last reading that did not pause, and one can go unchecked: the contexts are read only once a batch has
+# been committed since the last reading.
 REPLAY_BATCH = 1_000
-LEAD_BOUND = MAX_LEAD + 4 * REPLAY_BATCH
+LEAD_BOUND = MAX_LEAD + 8 * REPLAY_BATCH
 # The mock application processes 200 blocks a second, far slower than a replay of empty blocks.
 APP_STEP = 100
 APP_STEP_INTERVAL_SECONDS = 0.5
@@ -34,6 +37,18 @@ REPLAY_TIMEOUT_SECONDS = 300
 CONTEXT = "mock_app"
 PAUSE_LINE = f"Massive sync pacing pauses block dumping: context {CONTEXT}"
 PAUSE_END_LINE = "PROFILE: Massive sync pacing paused block dumping for"
+
+
+# test-tools' NodeConfig has no member for the option, so it goes to hived on the command line. The class is built
+# with type() because a class statement subclassing test-tools' untyped NodeArguments fails strict type checking.
+_NodeArgumentsWithPacing = type(
+    "_NodeArgumentsWithPacing",
+    (tt.NodeArguments,),
+    {
+        "__annotations__": {"psql_massive_sync_pacing": str | None},
+        "psql_massive_sync_pacing": None,
+    },
+)
 
 
 def hived_paces_massive_sync() -> bool:
@@ -62,6 +77,27 @@ def create_block_log() -> tuple[tt.InitNode, int]:
         f"only {stop_block} blocks became irreversible"
     )
     return init_node, stop_block
+
+
+def replay(
+    haf_node: HafNode,
+    init_node: tt.InitNode,
+    stop_block: int,
+    arguments: tt.NodeArguments | None = None,
+) -> None:
+    """Replays init_node's block log up to stop_block, leaving hived in API mode."""
+    # The generated blocks are 3 s apart, so the block log's head is hours ahead of the wall clock; on the real
+    # clock hived would leave API mode at once, shutting down for a state from the future, before test-tools sees
+    # the replay finish. It runs on a clock that starts at that head instead.
+    haf_node.run(
+        replay_from=init_node.block_log,
+        stop_at_block=stop_block,
+        wait_for_live=False,
+        arguments=arguments,
+        time_control=tt.StartTimeControl(start_time="head_block_time"),
+        # test-tools counts the replay, paused for the mock application, against the wait for API mode
+        timeout=REPLAY_TIMEOUT_SECONDS,
+    )
 
 
 def register_mock_app(engine: sqlalchemy.Engine) -> None:
@@ -148,11 +184,7 @@ def test_massive_sync_waits_for_a_registered_context(haf_node: HafNode) -> None:
 
     # WHEN
     try:
-        haf_node.run(
-            replay_from=init_node.block_log,
-            stop_at_block=stop_block,
-            wait_for_live=False,
-        )
+        replay(haf_node, init_node, stop_block)
     finally:
         app.join()
     if errors:
@@ -181,11 +213,13 @@ def test_massive_sync_pacing_off_ignores_registrations(haf_node: HafNode) -> Non
         haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
     )
     register_mock_app(engine)
-    haf_node.config.psql_massive_sync_pacing = False
 
     # WHEN
-    haf_node.run(
-        replay_from=init_node.block_log, stop_at_block=stop_block, wait_for_live=False
+    replay(
+        haf_node,
+        init_node,
+        stop_block,
+        arguments=_NodeArgumentsWithPacing(psql_massive_sync_pacing="false"),
     )
     wait_for_committed_head(engine, stop_block)
 
