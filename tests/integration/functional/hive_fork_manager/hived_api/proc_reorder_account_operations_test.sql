@@ -17,8 +17,17 @@ BEGIN
     CREATE TABLE public.account_operations_before AS SELECT * FROM hafd.account_operations;
     CREATE TABLE public.relation_before AS
     SELECT oid, reltype, relacl::text, reloptions::text FROM pg_class WHERE oid = 'hafd.account_operations'::regclass;
+END;
+$BODY$
+;
 
-    -- left behind by an interrupted reorder
+CREATE OR REPLACE PROCEDURE haf_admin_test_when()
+LANGUAGE 'plpgsql'
+    AS
+$BODY$
+BEGIN
+    -- left behind by an interrupted reorder. It is made here, not in given, because the update variant runs
+    -- the update script, which drops an interrupted reorder's tables, between the steps
     CREATE UNLOGGED TABLE hafd.account_operations_reorder_sorted_7 ( LIKE hafd.account_operations );
     INSERT INTO hafd.account_operations_reorder_sorted_7 SELECT * FROM hafd.account_operations LIMIT 10;
     ALTER TABLE hafd.account_operations_reorder_sorted_7 OWNER TO hived_group;

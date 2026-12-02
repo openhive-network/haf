@@ -13,9 +13,7 @@ BEGIN
     SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 5001, 10000 ) i;
     COMMIT;
 
-    -- hive.proc_reorder_account_operations drops it first thing
-    CREATE UNLOGGED TABLE hafd.account_operations_reorder_sorted_7 ( LIKE hafd.account_operations );
-    ALTER TABLE hafd.account_operations_reorder_sorted_7 OWNER TO hived_group;
+    CREATE TABLE public.marker_left( left_ BOOLEAN NOT NULL );
 END;
 $BODY$
 ;
@@ -25,9 +23,17 @@ LANGUAGE 'plpgsql'
     AS
 $BODY$
 BEGIN
+    -- hive.proc_reorder_account_operations drops it first thing. It is made and checked here, because the
+    -- update variant runs the update script, which drops an interrupted reorder's tables, between the steps
+    CREATE UNLOGGED TABLE hafd.account_operations_reorder_sorted_7 ( LIKE hafd.account_operations );
+    ALTER TABLE hafd.account_operations_reorder_sorted_7 OWNER TO hived_group;
+    COMMIT;
+
     -- twice the heap, without the default margin of a tenth of it
     PERFORM set_config( 'hive.account_operations_reorder_free_space', ( 2 * pg_relation_size( 'hafd.account_operations' ) )::TEXT, FALSE );
     CALL hive.proc_restore_indexes( 'hafd.account_operations' );
+
+    INSERT INTO public.marker_left VALUES ( to_regclass( 'hafd.account_operations_reorder_sorted_7' ) IS NOT NULL );
 END;
 $BODY$
 ;
@@ -51,7 +57,7 @@ BEGIN
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints WHERE table_name = 'hafd.account_operations' AND is_foreign_key = FALSE AND status != 'created' ),
         'Not every index of hafd.account_operations was restored';
 
-    ASSERT to_regclass( 'hafd.account_operations_reorder_sorted_7' ) IS NOT NULL,
+    ASSERT ( SELECT left_ FROM public.marker_left ),
         'hive.proc_reorder_account_operations ran although the free space was too little';
 
     ASSERT ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass ),
