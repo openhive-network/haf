@@ -5,6 +5,7 @@
 #include <fc/log/logger.hpp>
 
 #include <iterator>
+#include <sstream>
 #include <thread>
 
 namespace hive { namespace plugins { namespace sql_serializer {
@@ -14,8 +15,8 @@ massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::applicati
   , _app( app )
   , _settings( pacing_settings )
 {
-  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind; a context holding a pause for ${s} s is ignored",
-    ( "s", _settings.max_pause.count() ) );
+  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind; a context holding a pause for ${s} s is ignored; the contexts not live are logged every ${i} s",
+    ( "s", _settings.max_pause.count() )( "i", SPREAD_LOG_INTERVAL.count() ) );
 }
 
 void massive_sync_pacing::on_batch_dumped( uint32_t block_num )
@@ -43,10 +44,14 @@ void massive_sync_pacing::wait_for_registered_contexts()
 
     const auto now = fc::time_point::now();
     const auto holding = holding_contexts( lags, now );
+    const bool pause_starts_or_ends = _paused == holding.empty();
+    const bool spread_due = pause_starts_or_ends || now - _spread_logged_at >= fc::seconds( SPREAD_LOG_INTERVAL.count() );
     if ( holding.empty() )
     {
       if ( _paused )
         log_pause_end( lags, "resumed" );
+      if ( spread_due )
+        log_spread( lags, now );
       return;
     }
 
@@ -59,11 +64,14 @@ void massive_sync_pacing::wait_for_registered_contexts()
         ( "c", _pause_cause.name )( "b", _pause_cause.current_block_num )( "l", _pause_cause.lead() )( "h", _pause_cause.head )
         ( "m", _pause_cause.max_lead )( "w", _pause_cause.low_watermark() ) );
     }
+    if ( spread_due )
+      log_spread( lags, now );
 
     std::this_thread::sleep_for( POLL_INTERVAL );
     if ( _app.is_interrupt_request() )
     {
       log_pause_end( lags, "ended by shutdown" );
+      log_spread( lags, fc::time_point::now() );
       return;
     }
   }
@@ -77,11 +85,11 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
     if ( !_conn )
       _conn = std::make_unique< pqxx::connection >( _db_url );
     pqxx::nontransaction tx( *_conn );
-    for ( const auto& row : tx.exec( "SELECT name, current_block_num, max_lead_blocks, head_block FROM hive.massive_sync_pacing_contexts()" ) )
+    for ( const auto& row : tx.exec( "SELECT name, current_block_num, max_lead_blocks, head_block FROM hive.massive_sync_contexts()" ) )
       lags.push_back( {
           row[ "name" ].as< std::string >()
         , row[ "current_block_num" ].as< int64_t >()
-        , row[ "max_lead_blocks" ].as< int64_t >()
+        , row[ "max_lead_blocks" ].as< int64_t >( 0 )
         , row[ "head_block" ].as< int64_t >()
       } );
   }
@@ -109,6 +117,8 @@ std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_con
 
   for ( const auto& lag : lags )
   {
+    if ( !lag.paced() )
+      continue;
     listed.insert( lag.name );
 
     if ( _ignored.count( lag.name ) )
@@ -162,6 +172,31 @@ void massive_sync_pacing::log_pause_end( const std::vector< context_lag >& lags,
     ( "c", _pause_cause.name )( "b0", _pause_cause.current_block_num )( "l0", _pause_cause.lead() )( "h0", _pause_cause.head )
     ( "m", _pause_cause.max_lead )( "b", cause.current_block_num )( "h", cause.head ) );
   _paused = false;
+}
+
+void massive_sync_pacing::log_spread( const std::vector< context_lag >& lags, fc::time_point now )
+{
+  if ( lags.empty() )
+    return;
+
+  // the contexts are read the furthest behind first
+  const context_lag& slowest = lags.front();
+  const context_lag& fastest = lags.back();
+  std::ostringstream contexts;
+  for ( const auto& lag : lags )
+  {
+    if ( &lag != &lags.front() )
+      contexts << ", ";
+    contexts << lag.name << " at " << lag.current_block_num << " (lag " << lag.lead();
+    if ( lag.paced() )
+      contexts << ", max lead " << lag.max_lead;
+    contexts << ")";
+  }
+
+  ilog( "PROFILE: Massive sync context spread: ${s} blocks between ${slow} at block ${b0} and ${fast} at block ${b1}, HAF's head ${h}; ${n} contexts not live: ${c}",
+    ( "s", fastest.current_block_num - slowest.current_block_num )( "slow", slowest.name )( "b0", slowest.current_block_num )
+    ( "fast", fastest.name )( "b1", fastest.current_block_num )( "h", slowest.head )( "n", lags.size() )( "c", contexts.str() ) );
+  _spread_logged_at = now;
 }
 
 } } } // namespace hive::plugins::sql_serializer
