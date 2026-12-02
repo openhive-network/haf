@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/indexes_controler.h>
 #include <hive/plugins/sql_serializer/massive_sync_pacing.hpp>
+#include <hive/plugins/sql_serializer/massive_sync_vacuum.hpp>
 #include <hive/plugins/sql_serializer/write_ahead_log.hpp>
 
 #include <hive/chain/database.hpp>
@@ -51,7 +52,7 @@ namespace hive::plugins::sql_serializer {
         , uint32_t index_monitor_retry_budget_seconds = DEFAULT_INDEX_MONITOR_RETRY_BUDGET
         , massive_index_policy index_policy = massive_index_policy::drop_all
         , index_build_deferral build_deferral = index_build_deferral{}
-        , bool vacuum_during_massive_sync = true
+        , massive_sync_vacuum::settings vacuum_settings = massive_sync_vacuum::settings{}
         , massive_sync_pacing::settings pacing_settings = massive_sync_pacing::settings{}
       );
       ~indexation_state() = default;
@@ -123,6 +124,7 @@ namespace hive::plugins::sql_serializer {
       /// psql-massive-sync-vacuum: hived vacuums the tables a massive sync fills itself, with their insert autovacuum off;
       /// null when it is off. Declared before _dumper, whose massive sync uses it.
       const std::shared_ptr< insert_autovacuum_restorer > _insert_autovacuum;
+      const massive_sync_vacuum::settings _massive_sync_vacuum;
       const massive_sync_pacing::settings _massive_sync_pacing;
 
       hive::chain::database::signal_connection_ptr _on_irreversible_block_conn;

@@ -67,7 +67,7 @@ private:
  * insert_autovacuum_restorer::LOCK_TIMEOUT at construction keeps its insert autovacuum; the passes vacuum it all the same.
  *
  * A pass runs on its own thread and connection each time the writers' committed batches have grown the tables
- * by 1/PASS_SPAN_FRACTION of shared_buffers since the last pass; a pass that is still running when more batches
+ * by settings::span_mb, or when that is 0 by 1/PASS_SPAN_FRACTION of shared_buffers, since the last pass; a pass that is still running when more batches
  * are committed covers them all in the next one, so the writers never wait for it.
  * Rows an open snapshot (an application's, or another writer's still running transaction) can still see are
  * left unmarked by a pass. Nothing is lost: VACUUM skips only the pages the visibility map already has, so the
@@ -78,11 +78,19 @@ private:
 class massive_sync_vacuum
 {
 public:
-  // A pass's span is this fraction of shared_buffers, shared with the indexes and the other tables' pages.
+  struct settings
+  {
+    // psql-massive-sync-vacuum: false leaves the vacuums and the tables' autovacuum settings to PostgreSQL
+    bool enabled = true;
+    // psql-massive-sync-vacuum-span-mb: MB the tables grow between passes; 0 takes the span from shared_buffers
+    uint32_t span_mb = 0;
+  };
+
+  // Without settings::span_mb, a pass's span is this fraction of shared_buffers, shared with the indexes and the other tables' pages.
   static constexpr int64_t PASS_SPAN_FRACTION = 4;
 
   /// Stops restorer's retries, turns insert autovacuum of the tables off and starts the vacuum thread.
-  massive_sync_vacuum( std::string db_url, appbase::application& app, std::shared_ptr< insert_autovacuum_restorer > restorer );
+  massive_sync_vacuum( std::string db_url, appbase::application& app, std::shared_ptr< insert_autovacuum_restorer > restorer, settings vacuum_settings );
   /// Cancels a pass in progress and stops the thread. Without finish(), insert autovacuum stays off
   /// until hived's next start restores it.
   ~massive_sync_vacuum();
@@ -108,6 +116,7 @@ private:
   const std::string _db_url;
   appbase::application& _app;
   const std::shared_ptr< insert_autovacuum_restorer > _restorer;
+  const settings _settings;
 
   std::mutex _mutex;
   std::condition_variable _cv;

@@ -13,6 +13,7 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     , uint32_t account_operation_threads
     , uint32_t pruning_tail_size
     , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
+    , massive_sync_vacuum::settings vacuum_settings
     , massive_sync_pacing::settings pacing_settings
     , bool synchronous_mode) : app(app), _db_url(db_url), _synchronous_mode(synchronous_mode) {
     using namespace std::string_literals;
@@ -21,7 +22,7 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     _transactions_controller = transaction_controllers::build_own_transaction_controller( db_url, "reindex dumper", app );
     _end_massive_sync_processor = std::make_unique< end_massive_sync_processor >( db_url, app );
     if ( insert_autovacuum )
-      _vacuum = std::make_unique< massive_sync_vacuum >( db_url, app, std::move( insert_autovacuum ) );
+      _vacuum = std::make_unique< massive_sync_vacuum >( db_url, app, std::move( insert_autovacuum ), vacuum_settings );
     if ( pacing_settings.enabled )
       _pacing = std::make_unique< massive_sync_pacing >( db_url, app, pacing_settings );
     constexpr auto ONE_THREAD_WRITERS_NUMBER = 4; // a thread for dumping blocks + a thread dumping multisignatures + a thread for accounts
