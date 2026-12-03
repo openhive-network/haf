@@ -106,8 +106,16 @@ def register_mock_app(engine: sqlalchemy.Engine) -> None:
         conn.execute(
             text(f"SELECT hive.app_create_context( '{CONTEXT}', '{CONTEXT}' )")
         )
-        # an application runs its massive sync with its context detached
-        conn.execute(text(f"SELECT hive.app_context_detach( '{CONTEXT}' )"))
+        # An application runs its massive sync with its context detached. hive.app_context_detach needs the
+        # unreachable event that hived inserts only when it initializes the database, so the context is flagged
+        # detached directly, and that initialization gives it the unreachable events_id.
+        conn.execute(
+            text(
+                "UPDATE hafd.contexts_attachment SET is_attached = FALSE"
+                " WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = :context )"
+            ),
+            {"context": CONTEXT},
+        )
         conn.execute(
             text(f"SELECT hive.app_set_massive_sync_pacing( '{CONTEXT}', {MAX_LEAD} )")
         )
