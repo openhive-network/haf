@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/indexes_controler.h>
 #include <hive/plugins/sql_serializer/massive_sync_pacing.hpp>
+#include <hive/plugins/sql_serializer/operation_stage.hpp>
 #include <hive/plugins/sql_serializer/massive_sync_vacuum.hpp>
 #include <hive/plugins/sql_serializer/write_ahead_log.hpp>
 
@@ -54,6 +55,7 @@ namespace hive::plugins::sql_serializer {
         , index_build_deferral build_deferral = index_build_deferral{}
         , massive_sync_vacuum::settings vacuum_settings = massive_sync_vacuum::settings{}
         , massive_sync_pacing::settings pacing_settings = massive_sync_pacing::settings{}
+        , operation_stage::settings stage_settings = operation_stage::settings{}
       );
       ~indexation_state() = default;
       indexation_state& operator=( indexation_state& ) = delete;
@@ -126,6 +128,7 @@ namespace hive::plugins::sql_serializer {
       const std::shared_ptr< insert_autovacuum_restorer > _insert_autovacuum;
       const massive_sync_vacuum::settings _massive_sync_vacuum;
       const massive_sync_pacing::settings _massive_sync_pacing;
+      const operation_stage::settings _operation_stage;
 
       hive::chain::database::signal_connection_ptr _on_irreversible_block_conn;
       std::shared_ptr< data_dumper > _dumper;

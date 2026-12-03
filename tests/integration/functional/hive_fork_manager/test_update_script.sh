@@ -147,6 +147,9 @@ make_hafd_schema_of_last_release() {
               ALTER TABLE hafd.contexts DROP COLUMN early_block_processing;
               ALTER TABLE hafd.contexts DROP COLUMN is_finalizing;
               ALTER TABLE hafd.contexts DROP COLUMN massive_sync_max_lead;
+              ALTER TABLE hafd.contexts DROP COLUMN operation_stage_consumer;
+              ALTER EXTENSION hive_fork_manager DROP TABLE hafd.operation_stage_chunks;
+              DROP TABLE hafd.operation_stage_chunks;
               ALTER TABLE hafd.indexes_constraints DROP COLUMN registered_at;
               ALTER TABLE hafd.applications DROP COLUMN health_function;
               ALTER TABLE hafd.applications DROP CONSTRAINT chk_hive_applications_contexts,

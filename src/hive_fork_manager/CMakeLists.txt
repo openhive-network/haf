@@ -24,6 +24,7 @@ ADD_PSQL_EXTENSION(
              state_provider.sql
              hived_connections.sql
              hived_api_impl_indexes.sql
+             operation_stage_schema.sql
              hived_api.sql
              state_providers/keyauth_types.sql
              save_restore_view_data.sql
@@ -63,6 +64,7 @@ ADD_PSQL_EXTENSION(
             app_api_impl.sql
             hived_api.sql
             app_api.sql
+            operation_stage.sql
             app_registry.sql
             api_helpers/block_api_support.sql
             authorization.sql

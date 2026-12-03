@@ -541,6 +541,13 @@ BEGIN
         ALTER TABLE hafd.contexts ADD COLUMN massive_sync_max_lead INTEGER;
     END IF;
 
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'hafd' AND table_name = 'contexts' AND column_name = 'operation_stage_consumer'
+    ) THEN
+        ALTER TABLE hafd.contexts ADD COLUMN operation_stage_consumer BOOL NOT NULL DEFAULT FALSE;
+    END IF;
+
     -- Existing rows count as registered at the update, so a pending build is deferred at most from then.
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
@@ -581,6 +588,22 @@ BEGIN
             CONSTRAINT fk_hive_custom_json_type_index_requests_context FOREIGN KEY ( context_id ) REFERENCES hafd.contexts( id ) ON DELETE CASCADE
         );
         ALTER EXTENSION hive_fork_manager ADD TABLE hafd.custom_json_type_index_requests;
+    END IF;
+
+    -- Created here, outside the extension script, so it is added to the extension explicitly (operation_stage_schema.sql
+    -- on fresh installs).
+    IF to_regclass('hafd.operation_stage_chunks') IS NULL THEN
+        CREATE UNLOGGED TABLE hafd.operation_stage_chunks (
+            first_block INTEGER NOT NULL,
+            last_block INTEGER NOT NULL,
+            chunk_table TEXT NOT NULL,
+            row_count BIGINT NOT NULL,
+            bytes BIGINT NOT NULL,
+            filenode OID NOT NULL,
+            loaded_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now(),
+            CONSTRAINT pk_hive_operation_stage_chunks PRIMARY KEY ( first_block )
+        );
+        ALTER EXTENSION hive_fork_manager ADD TABLE hafd.operation_stage_chunks;
     END IF;
 
     -- The table of the removed switch between the 'initplan' and 'c' shapes of the context views. The context

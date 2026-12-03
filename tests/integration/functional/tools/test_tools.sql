@@ -238,3 +238,42 @@ END;
 $BODY$
 ;
 
+
+-- Loads the operation stage chunk starting at _first_block on the dblink connection _connection (opened when needed)
+-- as hived's stager does: hive.operation_stage_create_chunk, a COPY FREEZE of its rows and
+-- hive.operation_stage_register_chunk in one transaction, which stays open unless _commit. This session writes the
+-- rows to a file the server reads, in place of the stager's stream from a second connection. Needs dblink.
+-- Returns the number of rows loaded.
+CREATE OR REPLACE FUNCTION test.operation_stage_load_chunk( _connection TEXT, _first_block INTEGER, _commit BOOLEAN = TRUE )
+    RETURNS BIGINT
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __file TEXT := format( '/tmp/haf_operation_stage_test_%s_%s.bin', current_database(), _first_block );
+    __table TEXT;
+    __query TEXT;
+    __rows BIGINT;
+BEGIN
+    IF NOT _connection = ANY( COALESCE( dblink_get_connections(), '{}' ) ) THEN
+        PERFORM dblink_connect( _connection, format( 'dbname=%s user=%s port=%s host=%s'
+            , current_database(), current_user, current_setting( 'port' )
+            , split_part( current_setting( 'unix_socket_directories' ), ',', 1 ) ) );
+    END IF;
+
+    PERFORM dblink_exec( _connection, 'BEGIN' );
+    SELECT r.t, r.q INTO __table, __query
+    FROM dblink( _connection, format( 'SELECT chunk_table, source_query FROM hive.operation_stage_create_chunk( %s )', _first_block ) ) AS r( t TEXT, q TEXT );
+    EXECUTE format( 'COPY ( %s ) TO %L (FORMAT binary)', __query, __file );
+    __rows := split_part(
+          dblink_exec( _connection, format( 'COPY %s FROM PROGRAM %L (FORMAT binary, FREEZE)', __table, format( 'cat %1$s && rm %1$s', __file ) ) )
+        , ' ', 2 )::BIGINT;
+    PERFORM * FROM dblink( _connection, format( 'SELECT hive.operation_stage_register_chunk( %s, %s )', _first_block, __rows ) ) AS r( v TEXT );
+    IF _commit THEN
+        PERFORM dblink_exec( _connection, 'COMMIT' );
+    END IF;
+    RETURN __rows;
+END;
+$BODY$
+;

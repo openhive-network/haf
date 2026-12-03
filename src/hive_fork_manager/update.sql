@@ -609,6 +609,7 @@ BEGIN
     AND ist.table_type = 'BASE TABLE'
     AND hrt.shadow_table_name IS NULL -- is not a shadow table
     AND spr.tables IS NULL -- is not a state provider table
+    AND ist.table_name NOT LIKE 'operation\_stage\_chunk\_%' -- is not a chunk of the operation stage, which hived drops
     ORDER BY ist.table_name;
 END;
 $BODY$
