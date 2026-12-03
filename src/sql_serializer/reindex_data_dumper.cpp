@@ -15,7 +15,6 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
     , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
     , massive_sync_vacuum::settings vacuum_settings
     , massive_sync_pacing::settings pacing_settings
-    , operation_stage::settings stage_settings
     , bool synchronous_mode) : app(app), _db_url(db_url), _synchronous_mode(synchronous_mode) {
     using namespace std::string_literals;
     ilog( "Starting reindexing dump to database with ${o} operations and ${t} transactions threads, synchronous_mode=${s}",
@@ -26,8 +25,6 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
       _vacuum = std::make_unique< massive_sync_vacuum >( db_url, app, std::move( insert_autovacuum ), vacuum_settings );
     if ( pacing_settings.enabled )
       _pacing = std::make_unique< massive_sync_pacing >( db_url, app, pacing_settings );
-    if ( stage_settings.enabled )
-      _stage = std::make_unique< operation_stage >( db_url, app, stage_settings );
     constexpr auto ONE_THREAD_WRITERS_NUMBER = 4; // a thread for dumping blocks + a thread dumping multisignatures + a thread for accounts
     auto NUMBER_OF_PROCESSORS_THREADS = ONE_THREAD_WRITERS_NUMBER + operations_threads + transactions_threads + account_operation_threads;
     auto execute_end_massive_sync_callback = [this, pruning_tail_size](block_num_rendezvous_trigger::BLOCK_NUM _block_num ) {
@@ -37,8 +34,6 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
             _vacuum->on_batch_dumped( _block_num );
           if ( _pacing )
             _pacing->on_batch_dumped( _block_num );
-          if ( _stage )
-            _stage->on_batch_dumped();
       }
     };
 
@@ -141,8 +136,6 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
         _vacuum->on_batch_dumped( static_cast<uint32_t>(last_block_num) );
       if ( _pacing )
         _pacing->on_batch_dumped( static_cast<uint32_t>(last_block_num) );
-      if ( _stage )
-        _stage->on_batch_dumped();
     }
   }
 
@@ -163,9 +156,6 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
 
     if ( _vacuum )
       _vacuum->finish();
-
-    if ( _stage )
-      _stage->finish();
   }
 
   void reindex_data_dumper::mark_irreversible_data_as_dirty( bool is_dirty ) {
