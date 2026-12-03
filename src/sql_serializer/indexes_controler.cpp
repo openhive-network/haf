@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/container_data_writer.h>
+#include <hive/plugins/sql_serializer/copy_stream.hpp>
 #include <hive/plugins/sql_serializer/indexes_controler.h>
 #include <hive/plugins/sql_serializer/queries_commit_data_processor.h>
 #include <hive/plugins/sql_serializer/indexes_interruptor.h>
@@ -179,29 +180,9 @@ int64_t stream_sorted_account_operations(PGconn* source, PGconn* target, const s
 {
   exec_for_copyback(source, "COPY " + sorted_table + " TO STDOUT (FORMAT binary)", PGRES_COPY_OUT);
   exec_for_copyback(target, "COPY hafd.account_operations FROM STDIN (FORMAT binary, FREEZE)", PGRES_COPY_IN);
-  for (;;)
-  {
-    char* data = nullptr;
-    const int length = PQgetCopyData(source, &data, 0);
-    if (length == -1)
-      break;
-    if (length < 0)
-      throw std::runtime_error("Reading " + sorted_table + " for the copy-back of hafd.account_operations failed: " + PQerrorMessage(source));
-    const bool sent = PQputCopyData(target, data, length) == 1;
-    PQfreemem(data);
-    if (!sent)
-      throw std::runtime_error("Writing " + sorted_table + " back into hafd.account_operations failed: " + PQerrorMessage(target));
-  }
-
-  const pg_result_ptr read(PQgetResult(source), &PQclear);
-  if (PQresultStatus(read.get()) != PGRES_COMMAND_OK)
-    throw std::runtime_error("Reading " + sorted_table + " for the copy-back of hafd.account_operations failed: " + PQerrorMessage(source));
-  if (PQputCopyEnd(target, nullptr) != 1)
-    throw std::runtime_error("Writing " + sorted_table + " back into hafd.account_operations failed: " + PQerrorMessage(target));
-  const pg_result_ptr written(PQgetResult(target), &PQclear);
-  if (PQresultStatus(written.get()) != PGRES_COMMAND_OK)
-    throw std::runtime_error("Writing " + sorted_table + " back into hafd.account_operations failed: " + PQerrorMessage(target));
-  return std::stoll(PQcmdTuples(written.get()));
+  return stream_copy_rows(source, target,
+    "Reading " + sorted_table + " for the copy-back of hafd.account_operations",
+    "Writing " + sorted_table + " back into hafd.account_operations");
 }
 
 bool is_account_operations_range_sorted(PGconn* source, const std::string& sorted_table)

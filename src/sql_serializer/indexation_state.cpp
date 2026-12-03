@@ -188,6 +188,7 @@ indexation_state::indexation_state(
   , index_build_deferral build_deferral
   , massive_sync_vacuum::settings vacuum_settings
   , massive_sync_pacing::settings pacing_settings
+  , operation_stage::settings stage_settings
 )
   : _main_plugin( main_plugin )
   , _chain_db( chain_db )
@@ -204,6 +205,7 @@ indexation_state::indexation_state(
   , _insert_autovacuum( vacuum_settings.enabled ? std::make_shared< insert_autovacuum_restorer >( db_url, app ) : nullptr )
   , _massive_sync_vacuum( vacuum_settings )
   , _massive_sync_pacing( pacing_settings )
+  , _operation_stage( stage_settings )
   , _irreversible_block_num( NO_IRREVERSIBLE_BLOCK )
   , _indexes_controler( db_url, psql_index_threshold, index_monitor_retry_budget_seconds, index_policy, build_deferral, app )
   , _write_ahead_log{write_ahead_log}
@@ -440,6 +442,7 @@ indexation_state::update_state(
           , _insert_autovacuum
           , _massive_sync_vacuum
           , _massive_sync_pacing
+          , _operation_stage
           , use_synchronous_mode
         );
       }
@@ -483,6 +486,7 @@ indexation_state::update_state(
           , _insert_autovacuum
           , _massive_sync_vacuum
           , _massive_sync_pacing
+          , _operation_stage
           , use_synchronous_mode
         );
       }

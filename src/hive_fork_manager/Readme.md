@@ -985,6 +985,14 @@ The contexts a massive sync leaves behind: those not in their `live` stage, atta
 The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): those of `hive.massive_sync_contexts()` that registered a maximum lead,
 each with its `current_block_num`, `max_lead_blocks` and the `head_block` committed by `hive.end_massive_sync`.
 
+#### hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ), hive.operation_stage_next_chunk( ... ), hive.operation_stage_create_chunk( _first_block ), hive.operation_stage_register_chunk( _first_block, _row_count ), hive.operation_stage_release( ... )
+`hived`'s stager of the shared operation stage (see `hive.app_attach_staged_operations`). `hive.operation_stage_consumers` lists
+the consumers, the slowest first, with the bytes of the chunks each still needs and whether that fits the cap (`retained`).
+`hive.operation_stage_next_chunk` names the chunk to load next; `hive.operation_stage_create_chunk` creates it and returns the
+query of its rows, which `hived` streams by `COPY ... FREEZE` before `hive.operation_stage_register_chunk` and the commit;
+`hive.operation_stage_release` drops the chunks no retained consumer needs, each with a lock timeout. Applications cannot call
+the last four.
+
 #### hive.disable_indexes_of_irreversible( _policy )
 There are some indexes created by the extension on irreversible block data. Those indexes may slow down massive dumps of blocks data by hived. This function drops and saves description of indexes and FK constraints created on irreversible blocks table. Hived will use this function before starting massive sync of blocks.
 `_policy` is hived's `psql-massive-index-policy`: `'drop-all'` (default) drops every index, `'keep-monotonic'` only those with `massive_sync_class = 'defer'` in `hafd.indexes_constraints`.
@@ -1116,6 +1124,21 @@ Only a role that may act as the context's owner can call it. Nothing is register
 
 #### hive.app_clear_massive_sync_pacing( _context )
 Clears the registration made with `hive.app_set_massive_sync_pacing`; `hived` stops pacing for the context at its next check.
+
+#### hive.app_attach_staged_operations( _context, _first_block, _last_block )
+Returns a temporary view, `pg_temp.staged_operations_<_context>`, over the operations of blocks `_first_block.._last_block` that
+`hived` staged during a massive sync (see `psql-operation-stage` in src/sql_serializer/README.md), or `NULL`: the application then
+stages the range itself from `hafd.operations`, as it would without the stage. It returns `NULL` whenever a 10,000-block chunk
+covering the range is missing, not loaded yet (a load is visible only once it commits), past the committed head, being dropped, or
+not vouched for by `hafd.operation_stage_chunks` (truncated, or emptied by a crash); it never waits for `hived`.
+The view has the columns `id`, `block_num`, `trx_in_block`, `op_pos`, `op_type_id`, `custom_json_type_id`, `body_value` and the
+block's `created_at`, with the operations of the types `hive.operation_stage_op_types()` lists: every non-virtual type, the frequent
+virtual ones and those `hive.get_balance_impacting_operations()` reads. Their rows are frozen, so reading them sets no hint bits.
+Use the view in the calling transaction only: the call locks the chunks against their drop until it ends, and a chunk dropped
+after that drops the view. The call makes the context a consumer of the stage (`hafd.contexts.operation_stage_consumer`): until the
+context is in its `live` stage, attached or detached, `hived` keeps each chunk until the context has passed it, unless the chunks
+it still needs exceed `psql-operation-stage-cap-mb`. Only a role that may act as the context's owner can call it.
+Example: `SELECT hive.app_attach_staged_operations( 'hafbe_bal', 17000001, 17010000 );`
 
 #### hive.app_state_provider_import( state_provider, context )
 Imports state provider into contexts - the state provider tables are created and registered in `hafd.state_providers_registered` table.

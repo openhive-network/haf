@@ -1,0 +1,247 @@
+# private-test-exempt: paths_to_executables from test_tools.__private locates the hived binary under test, as test_massive_sync_pacing.py does; test_tools exposes no public equivalent.
+import subprocess
+import threading
+import time
+
+import pytest
+import sqlalchemy
+from sqlalchemy import text
+from sqlalchemy.pool import NullPool
+from test_tools.__private import paths_to_executables
+
+import test_tools as tt
+
+from haf_local_tools import get_irreversible_block
+from haf_local_tools.haf_node import HafNode
+from haf_local_tools.system.haf import (
+    assert_are_blocks_sync_with_haf_db,
+    create_and_run_init_node_with_retry,
+)
+
+GENERATED_BLOCKS = 30_000
+GENERATE_CHUNK = 1_000
+# Two whole 10,000-block chunks of the stage below the replay's last block.
+MIN_REPLAYED_BLOCKS = 24_000
+# The mock consumer is paced, so the replay waits for it and the stager loads chunks while it still reads them.
+MAX_LEAD = 2_000
+APP_STEP = 100
+APP_STEP_INTERVAL_SECONDS = 0.5
+REPLAY_TIMEOUT_SECONDS = 300
+CONTEXT = "mock_app"
+START_LINE = "The operation stage starts"
+LOAD_LINE = "PROFILE: The operation stage loaded hafd.operation_stage_chunk_"
+
+
+def hived_stages_operations() -> bool:
+    """Whether the hived under test runs the operation stage (its psql-operation-stage option)."""
+    help_text = subprocess.run(
+        [paths_to_executables.get_path_of("hived"), "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return "--psql-operation-stage" in help_text
+
+
+def create_block_log() -> tuple[tt.InitNode, int]:
+    """An init node whose block log has at least MIN_REPLAYED_BLOCKS irreversible blocks, and its last irreversible block."""
+    init_node = create_and_run_init_node_with_retry()
+    for _ in range(GENERATED_BLOCKS // GENERATE_CHUNK):
+        init_node.api.debug_node.debug_generate_blocks(
+            debug_key=tt.Account("initminer").private_key,
+            count=GENERATE_CHUNK,
+            skip=0,
+            miss_blocks=0,
+        )
+    stop_block = get_irreversible_block(init_node)
+    assert stop_block >= MIN_REPLAYED_BLOCKS, (
+        f"only {stop_block} blocks became irreversible"
+    )
+    return init_node, stop_block
+
+
+def replay(haf_node: HafNode, init_node: tt.InitNode, stop_block: int) -> None:
+    """Replays init_node's block log up to stop_block, leaving hived in API mode."""
+    # The generated blocks are 3 s apart, so the block log's head is hours ahead of the wall clock; on the real
+    # clock hived would leave API mode at once. It runs on a clock that starts at that head instead.
+    haf_node.run(
+        replay_from=init_node.block_log,
+        stop_at_block=stop_block,
+        wait_for_live=False,
+        time_control=tt.StartTimeControl(start_time="head_block_time"),
+        # test-tools counts the replay, paused for the mock application, against the wait for API mode
+        timeout=REPLAY_TIMEOUT_SECONDS,
+    )
+
+
+def register_mock_consumer(engine: sqlalchemy.Engine) -> None:
+    with engine.connect() as conn:
+        conn.execute(text(f"CREATE SCHEMA {CONTEXT}"))
+        conn.execute(
+            text(f"SELECT hive.app_create_context( '{CONTEXT}', '{CONTEXT}' )")
+        )
+        # An application runs its massive sync with its context detached. hive.app_context_detach needs the
+        # unreachable event that hived inserts only when it initializes the database, so the context is flagged
+        # detached directly, and that initialization gives it the unreachable events_id.
+        conn.execute(
+            text(
+                "UPDATE hafd.contexts_attachment SET is_attached = FALSE"
+                " WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = :context )"
+            ),
+            {"context": CONTEXT},
+        )
+        # Nothing is staged yet: the attach falls back, and makes the context a consumer.
+        fallback = conn.execute(
+            text(
+                f"SELECT hive.app_attach_staged_operations( '{CONTEXT}', 1, {APP_STEP} )::TEXT"
+            )
+        ).scalar_one()
+        assert fallback is None, (
+            f"operations were attached before hived ran: {fallback}"
+        )
+        conn.execute(
+            text(f"SELECT hive.app_set_massive_sync_pacing( '{CONTEXT}', {MAX_LEAD} )")
+        )
+
+
+def committed_head(conn: sqlalchemy.Connection) -> int:
+    head: int = conn.execute(
+        text("SELECT COALESCE( MAX( consistent_block ), 0 ) FROM hafd.hive_state")
+    ).scalar_one()
+    return head
+
+
+def staged_chunks(conn: sqlalchemy.Connection) -> int:
+    chunks: int = conn.execute(
+        text("SELECT count(*) FROM hafd.operation_stage_chunks")
+    ).scalar_one()
+    return chunks
+
+
+def consume_slowly(
+    engine: sqlalchemy.Engine,
+    stop_block: int,
+    staged_reads: list[int],
+    errors: list[Exception],
+) -> None:
+    """Advances the mock consumer by APP_STEP blocks every APP_STEP_INTERVAL_SECONDS, never past the committed head,
+    attaching each step's range from the stage; records the rows read from each range the stage covered. engine is
+    transactional: a range is attached and read in one transaction, which keeps its chunks from being dropped."""
+    try:
+        deadline = time.monotonic() + REPLAY_TIMEOUT_SECONDS
+        current_block_num = 0
+        with engine.connect() as conn:
+            while (head := committed_head(conn)) < stop_block:
+                assert time.monotonic() < deadline, (
+                    f"the replay did not reach block {stop_block}, it is at {head}"
+                )
+                next_block_num = min(head, current_block_num + APP_STEP)
+                if next_block_num > current_block_num:
+                    view = conn.execute(
+                        text(
+                            "SELECT hive.app_attach_staged_operations( :context, :first, :last )::TEXT"
+                        ),
+                        {
+                            "context": CONTEXT,
+                            "first": current_block_num + 1,
+                            "last": next_block_num,
+                        },
+                    ).scalar_one()
+                    if view is not None:
+                        staged_reads.append(
+                            conn.execute(
+                                text(f"SELECT count(*) FROM {view}")
+                            ).scalar_one()
+                        )
+                    current_block_num = next_block_num
+                    conn.execute(
+                        text(
+                            "UPDATE hafd.contexts SET current_block_num = :block WHERE name = :context"
+                        ),
+                        {"block": current_block_num, "context": CONTEXT},
+                    )
+                conn.commit()
+                time.sleep(APP_STEP_INTERVAL_SECONDS)
+    except Exception as error:  # handed to the test's thread, which re-raises it
+        errors.append(error)
+
+
+def assert_stage_dropped(engine: sqlalchemy.Engine) -> None:
+    with engine.connect() as conn:
+        assert staged_chunks(conn) == 0, "the registry still lists chunks"
+        left = conn.execute(
+            text(
+                "SELECT count(*) FROM pg_class WHERE relnamespace = 'hafd'::REGNAMESPACE"
+                " AND relname LIKE 'operation\\_stage\\_chunk\\_%'"
+            )
+        ).scalar_one()
+        assert left == 0, f"{left} chunk tables are left"
+
+
+def test_operation_stage_serves_a_detached_consumer(haf_node: HafNode) -> None:
+    """
+    With a detached massive-syncing context consuming the operation stage, hived's stager starts, loads the chunks the
+    context reads next, which it attaches instead of reading hafd.operations, and drops them all once the replay ends.
+    """
+    if not hived_stages_operations():
+        pytest.skip(
+            "the hived under test predates the operation stage (no --psql-operation-stage option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+    engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    register_mock_consumer(engine)
+
+    staged_reads: list[int] = []
+    errors: list[Exception] = []
+    consumer_engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool
+    )
+    app = threading.Thread(
+        target=consume_slowly,
+        args=(consumer_engine, stop_block, staged_reads, errors),
+    )
+    app.start()
+
+    # WHEN
+    try:
+        replay(haf_node, init_node, stop_block)
+    finally:
+        app.join()
+        consumer_engine.dispose()
+    if errors:
+        raise errors[0]
+
+    # THEN
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    assert staged_reads, "the consumer never attached a staged range"
+    # every generated block has its producer_reward operation, a staged type
+    assert min(staged_reads) > 0, "an attached range of blocks has no operations"
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    assert START_LINE in log, "the stager never started"
+    assert LOAD_LINE in log, "the stager never loaded a chunk"
+    assert_stage_dropped(engine)
+    engine.dispose()
+
+
+def test_operation_stage_without_consumers_does_nothing(haf_node: HafNode) -> None:
+    """With no context consuming the operation stage, a replay stages nothing and the stager logs nothing."""
+    if not hived_stages_operations():
+        pytest.skip(
+            "the hived under test predates the operation stage (no --psql-operation-stage option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+
+    # WHEN
+    replay(haf_node, init_node, stop_block)
+
+    # THEN
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    assert "operation stage" not in log, "the stager logged activity without consumers"
+    engine = sqlalchemy.create_engine(haf_node.database_url, poolclass=NullPool)
+    assert_stage_dropped(engine)
+    engine.dispose()

@@ -10,7 +10,7 @@ SET (CMAKE_FIND_LIBRARY_SUFFIXES ${ORIGINAL_LIB_SUFFIXES})
 FIND_LIBRARY(PQ_LIB pq REQUIRED)
 
 # hived builds this plugin in its own tree, where PostgreSQL_INCLUDE_DIRS is not set; indexes_controler.cpp
-# uses libpq directly for COPY FREEZE
+# and operation_stage.cpp use libpq directly for COPY FREEZE
 FIND_PATH(PQ_INCLUDE_DIR libpq-fe.h PATH_SUFFIXES postgresql REQUIRED)
 
 ADD_LIBRARY(
@@ -36,6 +36,8 @@ ADD_LIBRARY(
     vacuum_cleaner.cpp
     massive_sync_vacuum.cpp
     massive_sync_pacing.cpp
+    operation_stage.cpp
+    copy_stream.cpp
     contexts_compactor.cpp
     ${HEADERS}
 )

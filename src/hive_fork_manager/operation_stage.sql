@@ -1,0 +1,349 @@
+-- The shared operation stage: during a massive sync, hived's stager (src/sql_serializer/operation_stage.cpp) copies
+-- each 10,000-block range of hafd.operations its consumers are about to read, once, into a chunk: a standalone UNLOGGED
+-- table loaded by COPY FREEZE in the transaction that created it, so its rows are frozen and its pages all-visible from
+-- the start and no reader ever sets a hint bit or dirties a page. Applications read the chunks through
+-- hive.app_attach_staged_operations instead of each scanning and copying the range itself.
+--
+-- A consumer is a context that called hive.app_attach_staged_operations and is not in its live stage, attached or
+-- detached (applications run their massive sync detached). A chunk lives until every consumer has passed it, as long
+-- as the chunks a consumer still needs fit the stager's byte cap; a consumer that needs more is ignored until it
+-- catches up. Without consumers the stager loads nothing and drops every chunk.
+--
+-- Chunk k holds blocks k * 10000 + 1 .. ( k + 1 ) * 10000, the ranges of applications that sync in 10,000-block
+-- batches from block 1, and only blocks at or below HAF's consistent block.
+
+-- The update script generator creates hafd.operation_stage_chunks (operation_stage_schema.sql on fresh installs) before
+-- the update and adds it to the extension; registering it for pg_dump has to be done in the extension script.
+SELECT pg_catalog.pg_extension_config_dump('hafd.operation_stage_chunks', '');
+
+-- The first block of the chunk that holds _block_num.
+CREATE OR REPLACE FUNCTION hive.operation_stage_chunk_of( _block_num INTEGER )
+    RETURNS INTEGER
+    LANGUAGE sql
+    IMMUTABLE
+AS
+$BODY$
+    SELECT ( GREATEST( _block_num - 1, 0 ) / 10000 ) * 10000 + 1
+$BODY$;
+
+-- The operation types a chunk holds: what the applications that stage operations read, all non-virtual types, the
+-- frequent virtual ones and those hive.get_balance_impacting_operations() reads, which leaves out only rare virtual
+-- types (shutdown_witness, hardfork, dhf_funding, expired_account_notification, ...).
+CREATE OR REPLACE FUNCTION hive.operation_stage_op_types()
+    RETURNS SMALLINT[]
+    LANGUAGE sql
+    STABLE
+AS
+$BODY$
+    SELECT COALESCE( array_agg( ot.id ORDER BY ot.id ), '{}' )
+    FROM hafd.operation_types ot
+    WHERE NOT ot.is_virtual
+       OR ot.id IN ( 50, 51, 52, 53, 54, 55, 56, 57, 59, 61, 62, 63, 64, 65, 66, 68, 71, 72, 73, 80, 81, 83, 84, 85, 86, 88, 89, 90 )
+       OR ot.name IN ( SELECT b.get_balance_impacting_operations FROM hive.get_balance_impacting_operations() b )
+$BODY$;
+
+-- The contexts the stage is kept for: those that called hive.app_attach_staged_operations and are not in their
+-- live stage, attached or detached.
+CREATE OR REPLACE FUNCTION hive.operation_stage_consumer_contexts()
+    RETURNS TABLE( name TEXT, current_block_num INTEGER )
+    LANGUAGE sql
+    STABLE
+AS
+$BODY$
+    SELECT ctx.name::TEXT, ctx.current_block_num
+    FROM hafd.contexts ctx
+    WHERE ctx.operation_stage_consumer
+      AND ( (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage() )
+$BODY$;
+
+-- The last block of the stage's front: the end of the chunk holding the block _lookahead_blocks past the fastest
+-- consumer's, or of the chunk before it when that one does not end at or below HAF's consistent block.
+-- NULL without consumers.
+CREATE OR REPLACE FUNCTION hive.operation_stage_front( _lookahead_blocks INTEGER )
+    RETURNS INTEGER
+    LANGUAGE sql
+    STABLE
+AS
+$BODY$
+    SELECT CASE
+        WHEN hive.operation_stage_chunk_of( f.front ) + 9999 <= f.head THEN hive.operation_stage_chunk_of( f.front ) + 9999
+        ELSE hive.operation_stage_chunk_of( f.front ) - 1
+    END
+    FROM (
+        SELECT LEAST( hs.head, MAX( c.current_block_num ) + _lookahead_blocks ) AS front, hs.head
+        FROM hive.operation_stage_consumer_contexts() c
+        CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head FROM hafd.hive_state ) hs
+        GROUP BY hs.head
+    ) f
+$BODY$;
+
+-- The consumers of the stage, the slowest first. needed_bytes is the size of the chunks a consumer still needs, from
+-- the one holding its next block to the stage's front (hive.operation_stage_front); a chunk not staged yet counts as
+-- the average staged chunk, or before any is staged as hafd.operations' average 10,000 blocks. A consumer that needs
+-- more than _cap_bytes is not retained: the stage ignores it until it catches up.
+CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    RETURNS TABLE( name TEXT, current_block_num INTEGER, needed_bytes BIGINT, retained BOOLEAN )
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+DECLARE
+    __front INTEGER := hive.operation_stage_front( _lookahead_blocks );
+    __chunk_bytes BIGINT;
+BEGIN
+    IF __front IS NULL THEN
+        RETURN;
+    END IF;
+
+    SELECT AVG( sc.bytes )::BIGINT INTO __chunk_bytes FROM hafd.operation_stage_chunks sc;
+    IF __chunk_bytes IS NULL THEN
+        SELECT pg_table_size( 'hafd.operations' ) * 10000 / GREATEST( COALESCE( MAX( hs.consistent_block ), 0 ), 1 )
+        INTO __chunk_bytes
+        FROM hafd.hive_state hs;
+    END IF;
+
+    RETURN QUERY
+    SELECT c.name, c.current_block_num, n.needed, n.needed <= _cap_bytes
+    FROM hive.operation_stage_consumer_contexts() c
+    CROSS JOIN LATERAL (
+        SELECT COALESCE( SUM( COALESCE( sc.bytes, __chunk_bytes ) ), 0 )::BIGINT AS needed
+        FROM generate_series( hive.operation_stage_chunk_of( c.current_block_num + 1 ), __front, 10000 ) k
+        LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
+    ) n
+    ORDER BY c.current_block_num, c.name;
+END;
+$BODY$;
+
+-- The first block of the chunk hived's stager loads next, or NULL when there is none to load: the lowest chunk not
+-- staged yet from the one holding the next block of the slowest retained consumer up to the stage's front, while the
+-- staged chunks take less than _cap_bytes.
+CREATE OR REPLACE FUNCTION hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    RETURNS INTEGER
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+DECLARE
+    __front INTEGER := hive.operation_stage_front( _lookahead_blocks );
+    __floor INTEGER;
+BEGIN
+    IF __front IS NULL OR ( SELECT COALESCE( SUM( sc.bytes ), 0 ) FROM hafd.operation_stage_chunks sc ) >= _cap_bytes THEN
+        RETURN NULL;
+    END IF;
+
+    SELECT MIN( c.current_block_num ) INTO __floor
+    FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ) c
+    WHERE c.retained;
+    IF __floor IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    RETURN (
+        SELECT MIN( k )
+        FROM generate_series( hive.operation_stage_chunk_of( __floor + 1 ), __front, 10000 ) k
+        WHERE NOT EXISTS ( SELECT 1 FROM hafd.operation_stage_chunks sc WHERE sc.first_block = k )
+    );
+END;
+$BODY$;
+
+-- Starts the load of the chunk of blocks _first_block .. _first_block + 9999, which must end at or below HAF's
+-- consistent block: creates its UNLOGGED table and returns it with the query that reads its rows, in id order.
+-- The caller (hived's stager), in the same transaction, streams COPY ( source_query ) TO STDOUT (FORMAT binary) from
+-- another connection into COPY chunk_table FROM STDIN (FORMAT binary, FREEZE), as a top-level statement, then calls
+-- hive.operation_stage_register_chunk and commits; until then no other session sees the chunk.
+CREATE OR REPLACE FUNCTION hive.operation_stage_create_chunk( _first_block INTEGER )
+    RETURNS TABLE( chunk_table TEXT, source_query TEXT )
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __last_block INTEGER := _first_block + 9999;
+    __head INTEGER;
+BEGIN
+    IF _first_block IS NULL OR _first_block < 1 OR hive.operation_stage_chunk_of( _first_block ) != _first_block THEN
+        RAISE EXCEPTION 'Block % does not start an operation stage chunk', _first_block;
+    END IF;
+    SELECT COALESCE( MAX( hs.consistent_block ), 0 ) INTO __head FROM hafd.hive_state hs;
+    IF __last_block > __head THEN
+        RAISE EXCEPTION 'The operation stage chunk of blocks %..% ends past HAF''s consistent block %', _first_block, __last_block, __head;
+    END IF;
+    IF EXISTS ( SELECT 1 FROM hafd.operation_stage_chunks sc WHERE sc.first_block = _first_block ) THEN
+        RAISE EXCEPTION 'The operation stage chunk of blocks %..% is already staged', _first_block, __last_block;
+    END IF;
+
+    chunk_table := format( 'hafd.operation_stage_chunk_%s', _first_block );
+    -- a table the registry does not list was left by a load that never committed its registry row
+    EXECUTE format( 'DROP TABLE IF EXISTS %s CASCADE', chunk_table );
+    -- frozen from its load, a chunk never needs a vacuum
+    EXECUTE format(
+        $SQL$CREATE UNLOGGED TABLE %s (
+              id BIGINT NOT NULL
+            , block_num INTEGER NOT NULL
+            , trx_in_block SMALLINT NOT NULL
+            , op_pos INTEGER NOT NULL
+            , op_type_id SMALLINT NOT NULL
+            , custom_json_type_id SMALLINT
+            , body_value JSONB
+            , created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL
+        ) WITH ( autovacuum_enabled = false, toast.autovacuum_enabled = false )$SQL$
+        , chunk_table
+    );
+    EXECUTE format( 'GRANT SELECT ON %s TO hive_applications_group', chunk_table );
+    EXECUTE format( 'ALTER TABLE %s OWNER TO hived_group', chunk_table );
+
+    source_query := format(
+        $SQL$SELECT o.id, b.num, o.trx_in_block, o.op_pos, o.op_type_id, o.custom_json_type_id, o.body_value, b.created_at
+        FROM hafd.blocks b
+        JOIN hafd.operations o ON hafd.operation_id_to_block_num( o.id ) = b.num
+        WHERE b.num BETWEEN %1$s AND %2$s
+          AND o.id >= hafd.operation_id( %1$s, 0 ) AND o.id < hafd.operation_id( %3$s, 0 )
+          AND o.op_type_id = ANY( %4$L::SMALLINT[] )
+        ORDER BY o.id$SQL$
+        , _first_block, __last_block, __last_block + 1, hive.operation_stage_op_types()
+    );
+    RETURN NEXT;
+END;
+$BODY$;
+
+-- Registers the chunk starting at _first_block, which the caller's transaction created with
+-- hive.operation_stage_create_chunk and loaded with _row_count rows. Applications see it once that transaction commits.
+CREATE OR REPLACE FUNCTION hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
+    RETURNS VOID
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __chunk_table TEXT := format( 'hafd.operation_stage_chunk_%s', _first_block );
+BEGIN
+    INSERT INTO hafd.operation_stage_chunks( first_block, last_block, chunk_table, row_count, bytes, filenode )
+    VALUES (
+          _first_block
+        , _first_block + 9999
+        , __chunk_table
+        , _row_count
+        , pg_table_size( __chunk_table::REGCLASS )
+        , pg_relation_filenode( __chunk_table::REGCLASS )
+    );
+END;
+$BODY$;
+
+-- Drops the chunks that no retained consumer (hive.operation_stage_consumers) still needs: those every one of them has
+-- passed, all of them when there is none or with _all, and chunk tables the registry does not list (left by a load
+-- that failed before its commit, or emptied with the registry by a crash). A DROP waits at most _lock_timeout for the
+-- locks of the chunk's readers; a chunk it cannot lock is kept for a later call. Returns each chunk it tried to drop,
+-- and whether it dropped it. A dropped chunk drops the temporary views of hive.app_attach_staged_operations over it.
+CREATE OR REPLACE FUNCTION hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN = FALSE )
+    RETURNS TABLE( chunk_table TEXT, dropped BOOLEAN )
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __floor INTEGER;
+    __lock_timeout TEXT := current_setting( 'lock_timeout' );
+    __chunk RECORD;
+BEGIN
+    IF NOT _all THEN
+        SELECT MIN( c.current_block_num ) INTO __floor
+        FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ) c
+        WHERE c.retained;
+    END IF;
+
+    PERFORM set_config( 'lock_timeout', GREATEST( EXTRACT( EPOCH FROM _lock_timeout ) * 1000, 1 )::BIGINT::TEXT, TRUE );
+    FOR __chunk IN
+        SELECT sc.chunk_table AS name, sc.first_block
+        FROM hafd.operation_stage_chunks sc
+        WHERE __floor IS NULL OR sc.last_block <= __floor
+        UNION ALL
+        SELECT format( 'hafd.%I', c.relname ), NULL
+        FROM pg_class c
+        WHERE c.relnamespace = 'hafd'::REGNAMESPACE AND c.relkind = 'r' AND c.relname LIKE 'operation\_stage\_chunk\_%'
+          AND NOT EXISTS ( SELECT 1 FROM hafd.operation_stage_chunks sc WHERE sc.chunk_table = format( 'hafd.%I', c.relname ) )
+        ORDER BY 2, 1
+    LOOP
+        chunk_table := __chunk.name;
+        BEGIN
+            EXECUTE format( 'DROP TABLE IF EXISTS %s CASCADE', __chunk.name );
+            DELETE FROM hafd.operation_stage_chunks sc WHERE sc.first_block = __chunk.first_block;
+            dropped := TRUE;
+        EXCEPTION WHEN lock_not_available THEN
+            dropped := FALSE;
+        END;
+        RETURN NEXT;
+    END LOOP;
+    PERFORM set_config( 'lock_timeout', __lock_timeout, TRUE );
+END;
+$BODY$;
+
+-- Returns a temporary view, pg_temp.staged_operations_<_context>, over the staged operations of blocks
+-- _first_block.._last_block, or NULL when a chunk covering them is missing or cannot be vouched for: the caller then
+-- stages the range itself, as without the stage. It never waits for the stager.
+-- The view has the columns id, block_num, trx_in_block, op_pos, op_type_id, custom_json_type_id, body_value and
+-- created_at (the block's), and the operations of the types hive.operation_stage_op_types() lists. Use it in the
+-- calling transaction only: the chunks are locked against their drop until it ends, and a chunk dropped after that
+-- drops the view. The call makes _context a consumer of the stage until it is live; only a role that may act as the
+-- context's owner can make it.
+CREATE OR REPLACE FUNCTION hive.app_attach_staged_operations( _context hafd.context_name, _first_block INTEGER, _last_block INTEGER )
+    RETURNS REGCLASS
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __owner NAME;
+    __is_consumer BOOLEAN;
+    __chunk RECORD;
+    __parts TEXT[] := '{}';
+    __view TEXT := 'staged_operations_' || _context;
+BEGIN
+    IF _first_block IS NULL OR _last_block IS NULL OR _first_block < 1 OR _first_block > _last_block THEN
+        RAISE EXCEPTION 'Cannot attach staged operations of blocks %..%', _first_block, _last_block;
+    END IF;
+
+    SELECT hc.owner, hc.operation_stage_consumer INTO __owner, __is_consumer FROM hafd.contexts hc WHERE hc.name = _context;
+    IF __owner IS NULL THEN
+        RAISE EXCEPTION 'Context % does not exist', _context;
+    END IF;
+    IF NOT hive.can_impersonate( current_user, __owner ) THEN
+        RAISE EXCEPTION 'User % is not an owner of context % and cannot attach staged operations for it', current_user, _context;
+    END IF;
+    IF NOT __is_consumer THEN
+        UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = _context;
+    END IF;
+
+    FOR __chunk IN
+        SELECT k AS first_block, sc.chunk_table
+        FROM generate_series( hive.operation_stage_chunk_of( _first_block ), _last_block, 10000 ) k
+        LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
+        ORDER BY k
+    LOOP
+        IF __chunk.chunk_table IS NULL THEN
+            RETURN NULL;
+        END IF;
+        BEGIN
+            EXECUTE format( 'LOCK TABLE %s IN ACCESS SHARE MODE NOWAIT', __chunk.chunk_table );
+        EXCEPTION WHEN lock_not_available OR undefined_table THEN
+            RETURN NULL;
+        END;
+        -- Locked, the chunk can no longer be dropped. Its registry row, read again, vouches for it unless the table
+        -- was truncated (a new filenode) or emptied by crash recovery.
+        IF NOT EXISTS (
+            SELECT 1 FROM hafd.operation_stage_chunks sc
+            WHERE sc.first_block = __chunk.first_block
+              AND sc.filenode = pg_relation_filenode( to_regclass( sc.chunk_table ) )
+              AND ( sc.row_count = 0 OR pg_relation_size( to_regclass( sc.chunk_table ) ) > 0 )
+        ) THEN
+            RETURN NULL;
+        END IF;
+        __parts := __parts || format(
+              'SELECT id, block_num, trx_in_block, op_pos, op_type_id, custom_json_type_id, body_value, created_at FROM %s WHERE block_num BETWEEN %s AND %s'
+            , __chunk.chunk_table, _first_block, _last_block
+        );
+    END LOOP;
+
+    EXECUTE format( 'CREATE OR REPLACE TEMPORARY VIEW %I AS %s', __view, array_to_string( __parts, ' UNION ALL ' ) );
+    RETURN format( 'pg_temp.%I', __view )::REGCLASS;
+END;
+$BODY$;

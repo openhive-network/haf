@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS hafd.contexts(
     -- during a massive sync hived pauses dumping blocks while the context trails the committed head by more
     -- than this many blocks (see hive.app_set_massive_sync_pacing); NULL: not registered
     massive_sync_max_lead INTEGER,
+    -- the context called hive.app_attach_staged_operations: until it is live, hived's stager keeps the operation
+    -- stage for it (hive.operation_stage_consumers)
+    operation_stage_consumer BOOL NOT NULL DEFAULT FALSE,
     CONSTRAINT pk_hive_contexts PRIMARY KEY( id ),
     CONSTRAINT uq_hive_context_name UNIQUE ( name )
 );

@@ -295,6 +295,15 @@ GRANT EXECUTE ON FUNCTION
     , hive.missing_index_builds( _head_distance INTEGER, _max_deferral INTERVAL )
     , hive.massive_sync_contexts()
     , hive.massive_sync_pacing_contexts()
+    , hive.operation_stage_chunk_of( _block_num INTEGER )
+    , hive.operation_stage_op_types()
+    , hive.operation_stage_consumer_contexts()
+    , hive.operation_stage_front( _lookahead_blocks INTEGER )
+    , hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    , hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    , hive.operation_stage_create_chunk( _first_block INTEGER )
+    , hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
+    , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN )
     , hive.are_indexes_restored()
     , hive.are_fk_dropped()
     , hive.check_owner( _context hafd.context_name, _context_owner TEXT )
@@ -376,6 +385,10 @@ REVOKE EXECUTE ON FUNCTION
     , hive.initialize_extension_data()
     , hive.wait_for_contexts( _tail_size INTEGER )
     , hive.prune_blocks_data( _tail_size INTEGER )
+    , hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    , hive.operation_stage_create_chunk( _first_block INTEGER )
+    , hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
+    , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN )
 FROM hive_applications_group;
 
 REVOKE EXECUTE ON PROCEDURE

@@ -157,6 +157,8 @@ ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_concurrent_interrupted_t
  ADD_SQL_FUNCTIONAL_TEST( hived_api/index_builds_beside_account_operations_copyback_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/missing_index_builds_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/massive_sync_pacing_contexts_test.sql )
+ ADD_SQL_FUNCTIONAL_TEST( hived_api/operation_stage_load_test.sql )
+ ADD_SQL_FUNCTIONAL_TEST( hived_api/operation_stage_retention_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/massive_sync_contexts_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/account_operations_uq1_includes_op_type_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/remove_obsolete_end_massive_sync_test.sql )
