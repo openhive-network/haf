@@ -25,7 +25,7 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * hive.app_set_massive_sync_pacing: before a batch of blocks is handed to the writers, it holds the calling
  * thread, and with it hived's block application, while a context trails the head committed by
  * hive.end_massive_sync by more than its maximum lead. The pause ends once every such context is within
- * LOW_WATERMARK_PERCENT of its maximum lead. The contexts are attached and not in their live stage, read with
+ * LOW_WATERMARK_PERCENT of its maximum lead. The contexts are those not in their live stage, attached or detached, read with
  * hive.massive_sync_contexts(), which also returns those that registered no maximum lead.
  *
  * The lead is measured against the committed head, which applications can process, so a pause never waits

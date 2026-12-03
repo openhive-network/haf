@@ -43,8 +43,8 @@ BEGIN
     INTO __rows
     FROM hive.massive_sync_contexts() c;
 
-    ASSERT __rows = ARRAY[ 'unstarted_ctx:0:-:10000', 'paced_ctx:5000:1000:10000', 'unpaced_ctx:7000:-:10000', 'massive_stage_ctx:9500:-:10000' ]
-        , format( 'hived does not read exactly the attached contexts that are not live, the furthest behind first: %s', __rows );
+    ASSERT __rows = ARRAY[ 'unstarted_ctx:0:-:10000', 'detached_ctx:5000:-:10000', 'paced_ctx:5000:1000:10000', 'unpaced_ctx:7000:-:10000', 'massive_stage_ctx:9500:-:10000' ]
+        , format( 'hived does not read exactly the contexts that are not live, attached or detached, the furthest behind first: %s', __rows );
 
     ASSERT ( SELECT array_agg( p.name ) FROM hive.massive_sync_pacing_contexts() p ) = ARRAY[ 'paced_ctx' ]
         , 'The paced contexts are not those of hive.massive_sync_contexts() that registered a maximum lead';

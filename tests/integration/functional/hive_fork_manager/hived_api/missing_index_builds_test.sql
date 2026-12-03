@@ -52,17 +52,22 @@ BEGIN
     ASSERT deferred_by( 'test_blocks_signing_key_idx' ) = ARRAY[ 'syncing_ctx' ], 'A build on another table is not deferred';
     ASSERT deferred_by( 'test_operations_trx_in_block_idx', 999 ) IS NULL, 'The head distance is not configurable';
 
+    -- an application finalizes its massive sync detached, as hive.app_next_iteration leaves a context in a massive stage
+    UPDATE hafd.contexts_attachment SET is_attached = FALSE WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = 'syncing_ctx' );
+    ASSERT deferred_by( 'test_operations_trx_in_block_idx' ) = ARRAY[ 'syncing_ctx' ], 'Not deferred by a detached context in massive sync near the head';
+    UPDATE hafd.contexts_attachment SET is_attached = TRUE WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = 'syncing_ctx' );
+
     -- the deferral ends when the stage leaves massive sync
     UPDATE hafd.contexts SET loop.current_stage = hafd.live_stage() WHERE name = 'syncing_ctx';
     ASSERT deferred_by( 'test_operations_trx_in_block_idx' ) IS NULL, 'Deferred by a context in the live stage';
     UPDATE hafd.contexts SET loop.current_stage = hafd.wait_for_haf_stage() WHERE name = 'syncing_ctx';
     ASSERT deferred_by( 'test_operations_trx_in_block_idx' ) IS NULL, 'Deferred by a context waiting for HAF';
 
-    -- a flagged context defers the builds only while attached
+    -- a flagged context defers the builds, attached or detached
     PERFORM hive.app_set_finalizing( ARRAY[ 'registering_ctx' ] );
     ASSERT deferred_by( 'test_operations_trx_in_block_idx' ) = ARRAY[ 'registering_ctx' ], 'Not deferred by a flagged context';
     UPDATE hafd.contexts_attachment SET is_attached = FALSE WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = 'registering_ctx' );
-    ASSERT deferred_by( 'test_operations_trx_in_block_idx' ) IS NULL, 'Deferred by a detached context';
+    ASSERT deferred_by( 'test_operations_trx_in_block_idx' ) = ARRAY[ 'registering_ctx' ], 'Not deferred by a flagged detached context';
     UPDATE hafd.contexts_attachment SET is_attached = TRUE WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = 'registering_ctx' );
 
     -- all the finalizing contexts are named

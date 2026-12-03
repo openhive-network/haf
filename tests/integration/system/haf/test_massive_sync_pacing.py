@@ -106,6 +106,8 @@ def register_mock_app(engine: sqlalchemy.Engine) -> None:
         conn.execute(
             text(f"SELECT hive.app_create_context( '{CONTEXT}', '{CONTEXT}' )")
         )
+        # an application runs its massive sync with its context detached
+        conn.execute(text(f"SELECT hive.app_context_detach( '{CONTEXT}' )"))
         conn.execute(
             text(f"SELECT hive.app_set_massive_sync_pacing( '{CONTEXT}', {MAX_LEAD} )")
         )

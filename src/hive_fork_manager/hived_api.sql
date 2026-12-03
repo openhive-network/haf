@@ -822,10 +822,12 @@ BEGIN
 END;
 $BODY$;
 
--- The attached contexts that are finalizing their sync: flagged with hive.app_set_finalizing, or whose
+-- The contexts that are finalizing their sync: flagged with hive.app_set_finalizing, or whose
 -- committed stage is a massive-sync one while they are at most _head_distance blocks behind the
 -- irreversible head. An application whose stage stays a massive-sync one until it has built its own
--- indexes (hivemind's MASSIVE_WITH_INDEXES) is caught by the latter.
+-- indexes (hivemind's MASSIVE_WITH_INDEXES) is caught by the latter. Attachment is not a condition:
+-- hive.app_next_iteration keeps a context detached for as long as its stage is a massive-sync one and
+-- it is behind the irreversible head; a stopped application defers a build only up to the caller's cap.
 CREATE OR REPLACE FUNCTION hive.finalizing_contexts( _head_distance INTEGER )
     RETURNS TABLE( name TEXT )
     LANGUAGE plpgsql
@@ -836,24 +838,21 @@ BEGIN
     RETURN QUERY
     SELECT ctx.name::TEXT
     FROM hafd.contexts ctx
-    JOIN hafd.contexts_attachment hca ON hca.context_id = ctx.id
-    WHERE hca.is_attached
-      AND (
-            ctx.is_finalizing
-         OR (
-                (ctx.loop).current_stage IS NOT NULL
-            AND (ctx.loop).current_stage != hafd.live_stage()
-            AND (ctx.loop).current_stage != hafd.wait_for_haf_stage()
-            AND hive.app_get_irreversible_block() - ctx.current_block_num <= _head_distance
-         )
-      )
+    WHERE ctx.is_finalizing
+       OR (
+              (ctx.loop).current_stage IS NOT NULL
+          AND (ctx.loop).current_stage != hafd.live_stage()
+          AND (ctx.loop).current_stage != hafd.wait_for_haf_stage()
+          AND hive.app_get_irreversible_block() - ctx.current_block_num <= _head_distance
+       )
     ORDER BY ctx.name;
 END;
 $BODY$;
 
--- The contexts a massive sync leaves behind: attached and not in their live stage, with the maximum lead each
--- registered with hive.app_set_massive_sync_pacing (NULL when not registered) and the head committed by
--- hive.end_massive_sync, the furthest behind first.
+-- The contexts a massive sync leaves behind: those not in their live stage, attached or not (an application
+-- detaches its context for its own massive sync), with the maximum lead each registered with
+-- hive.app_set_massive_sync_pacing (NULL when not registered) and the head committed by hive.end_massive_sync,
+-- the furthest behind first.
 CREATE OR REPLACE FUNCTION hive.massive_sync_contexts()
     RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER )
     LANGUAGE plpgsql
@@ -864,10 +863,8 @@ BEGIN
     RETURN QUERY
     SELECT ctx.name::TEXT, ctx.current_block_num, NULLIF( ctx.massive_sync_max_lead, 0 ), hs.head_block
     FROM hafd.contexts ctx
-    JOIN hafd.contexts_attachment hca ON hca.context_id = ctx.id
     CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
-    WHERE hca.is_attached
-      AND ( (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage() )
+    WHERE (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage()
     ORDER BY ctx.current_block_num, ctx.name;
 END;
 $BODY$;

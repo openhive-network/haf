@@ -26,10 +26,13 @@ BEGIN
     PERFORM hive.app_set_massive_sync_pacing( 'live_ctx', 1000 );
     PERFORM hive.app_set_massive_sync_pacing( 'massive_stage_ctx', 3000 );
 
-    UPDATE hafd.contexts SET current_block_num = 5000 WHERE name IN ( 'lagging_ctx', 'detached_ctx', 'live_ctx' );
+    UPDATE hafd.contexts SET current_block_num = 5000 WHERE name IN ( 'lagging_ctx', 'live_ctx' );
     UPDATE hafd.contexts SET current_block_num = 9500, loop.current_stage = hive.stage( 'massive', 100, 1000 ) WHERE name = 'massive_stage_ctx';
     UPDATE hafd.contexts SET loop.current_stage = hafd.live_stage() WHERE name = 'live_ctx';
-    UPDATE hafd.contexts_attachment SET is_attached = FALSE WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = 'detached_ctx' );
+    -- an application runs its massive sync detached, as hive.app_next_iteration leaves a context in a massive stage
+    PERFORM hive.app_context_detach( 'detached_ctx' );
+    PERFORM hive.app_set_current_block_num( 'detached_ctx', 6000 );
+    UPDATE hafd.contexts SET loop.current_stage = hive.stage( 'MASSIVE_PROCESSING', 100, 1000 ) WHERE name = 'detached_ctx';
 END;
 $BODY$
 ;
@@ -45,8 +48,8 @@ BEGIN
     INTO __rows
     FROM hive.massive_sync_pacing_contexts() p;
 
-    ASSERT __rows = ARRAY[ 'unstarted_ctx:0:2000:10000', 'lagging_ctx:5000:1000:10000', 'massive_stage_ctx:9500:3000:10000' ]
-        , format( 'hived does not read exactly the attached, registered contexts that are not live: %s', __rows );
+    ASSERT __rows = ARRAY[ 'unstarted_ctx:0:2000:10000', 'lagging_ctx:5000:1000:10000', 'detached_ctx:6000:1000:10000', 'massive_stage_ctx:9500:3000:10000' ]
+        , format( 'hived does not read exactly the registered contexts that are not live, attached or detached: %s', __rows );
 END;
 $BODY$
 ;
