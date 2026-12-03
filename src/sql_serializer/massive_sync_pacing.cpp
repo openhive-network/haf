@@ -152,7 +152,7 @@ std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_con
     holding.push_back( lag );
   }
 
-  // a context no longer registered, attached or syncing is forgotten
+  // a context no longer registered or syncing is forgotten
   for ( auto it = _ignored.begin(); it != _ignored.end(); )
     it = listed.count( *it ) ? std::next( it ) : _ignored.erase( it );
 

@@ -286,7 +286,7 @@ Such a build holds back vacuum for the whole database while it scans the table, 
 `hafd.operations` can take hours, and it waits for every transaction older than itself before it
 finishes.
 
-`hived` does not start such a concurrent build while any attached context is finalizing its sync:
+`hived` does not start such a concurrent build while any context, attached or detached, is finalizing its sync:
 - the application flagged the context with **`hive.app_set_finalizing`**, or
 - the context's stage is a massive-sync one (any stage but `live` and `wait_for_haf`) while it is at
   most `psql-index-build-finalizing-distance` blocks (default 1000) behind the irreversible head.
@@ -365,7 +365,7 @@ SELECT hive.check_if_registered_indexes_created('my_app_context');
 ##### - Flagging a context as finalizing
 
 **`hive.app_set_finalizing( _contexts, _finalizing => TRUE )`** stores the flag in `hafd.contexts.is_finalizing`.
-While it is set on an attached context, `hived` defers the concurrent builds of registered indexes
+While it is set on a context, attached or detached, `hived` defers the concurrent builds of registered indexes
 (see *Registering an Index Dependency*). Set it before the application's own finalization and clear it
 with `_finalizing => FALSE` afterwards; a flag left set defers a build only up to `psql-index-build-max-deferral`.
 - Returns `FALSE` if any index is still missing.
@@ -977,7 +977,7 @@ After finishing a massive push of blocks, hived will invoke this method to sched
 is the last massively synced block - head or irreversible blocks.
 
 #### hive.massive_sync_contexts()
-The contexts a massive sync leaves behind: attached and not in their `live` stage, the furthest behind first, each with its
+The contexts a massive sync leaves behind: those not in their `live` stage, attached or detached (an application runs its massive sync detached), the furthest behind first, each with its
 `current_block_num`, the `max_lead_blocks` registered with `hive.app_set_massive_sync_pacing` (NULL when not registered) and the
 `head_block` committed by `hive.end_massive_sync`. `hived` paces and logs the spread of a massive sync from it.
 

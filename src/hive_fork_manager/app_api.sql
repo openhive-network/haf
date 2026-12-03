@@ -912,7 +912,7 @@ END
 $BODY$;
 
 --- _finalizing TRUE tells hived that the contexts are finalizing their sync (e.g. building their own indexes
---- after a massive sync). While an attached context is finalizing, hived starts no CREATE INDEX CONCURRENTLY
+--- after a massive sync). While a context, attached or detached, is finalizing, hived starts no CREATE INDEX CONCURRENTLY
 --- of an index registered with hive.register_index_dependency less than psql-index-build-max-deferral seconds
 --- ago, because its scan would hold back vacuum of the whole database. Clear the flag with _finalizing FALSE.
 CREATE OR REPLACE FUNCTION hive.app_set_finalizing( _contexts hive.contexts_group, _finalizing BOOLEAN DEFAULT TRUE )
@@ -936,7 +936,7 @@ END
 $BODY$;
 
 --- Asks hived not to leave the context behind during a massive sync (replay or P2P sync): while the context is
---- attached, not in its live stage and trails the head committed by hive.end_massive_sync by more than
+--- not in its live stage (attached or detached) and trails the head committed by hive.end_massive_sync by more than
 --- _max_lead_blocks blocks, hived pauses dumping new blocks, and resumes once the context is within 75% of it.
 --- See psql-massive-sync-pacing in src/sql_serializer/README.md. NULL or 0 clears the registration.
 --- Only a role that may act as the context's owner can change it.
