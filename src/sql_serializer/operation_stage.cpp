@@ -2,8 +2,6 @@
 
 #include <hive/plugins/sql_serializer/copy_stream.hpp>
 
-#include <appbase/application.hpp>
-
 #include <fc/log/logger.hpp>
 #include <fc/thread/thread.hpp>
 #include <fc/time.hpp>
@@ -51,9 +49,8 @@ void operation_stage::pg_cancel_freer::operator()( PGcancel* cancel ) const
   PQfreeCancel( cancel );
 }
 
-operation_stage::operation_stage( std::string db_url, appbase::application& app, settings stage_settings )
+operation_stage::operation_stage( std::string db_url, settings stage_settings )
   : _db_url( std::move( db_url ) )
-  , _app( app )
   , _settings( stage_settings )
 {
   _thread = std::thread( [this]{ run(); } );
@@ -62,33 +59,6 @@ operation_stage::operation_stage( std::string db_url, appbase::application& app,
 operation_stage::~operation_stage()
 {
   stop();
-}
-
-void operation_stage::on_batch_dumped()
-{
-  {
-    std::lock_guard< std::mutex > lock( _mutex );
-    _requested = true;
-  }
-  _cv.notify_one();
-}
-
-void operation_stage::finish()
-{
-  stop();
-  if ( _app.is_interrupt_request() )
-    return;
-
-  try
-  {
-    connect_if_needed( false );
-    release( true );
-  }
-  catch ( const std::exception& e )
-  {
-    elog( "Dropping the operation stage's chunks at the end of the massive sync failed: ${e}; the next massive sync's stager drops them", ( "e", e.what() ) );
-  }
-  drop_connections();
 }
 
 void operation_stage::stop()
@@ -133,10 +103,8 @@ void operation_stage::run()
   {
     {
       std::unique_lock< std::mutex > lock( _mutex );
-      _cv.wait( lock, [this]{ return _requested || _stopping; } );
-      if ( _stopping )
+      if ( _cv.wait_for( lock, STEP_INTERVAL, [this]{ return _stopping; } ) )
         return;
-      _requested = false;
     }
 
     try
@@ -149,10 +117,6 @@ void operation_stage::run()
       if ( !stopping() )
         elog( "The operation stage's step failed: ${e}; the next step retries it, applications read hafd.operations meanwhile", ( "e", e.what() ) );
     }
-
-    std::unique_lock< std::mutex > lock( _mutex );
-    if ( _cv.wait_for( lock, STEP_INTERVAL, [this]{ return _stopping; } ) )
-      return;
   }
 }
 
@@ -234,16 +198,21 @@ void operation_stage::step()
       ( "i", consumers - retained )( "n", consumers )( "mb", _cap_bytes / MB ) );
   _ignored = consumers - retained;
 
-  release( false );
+  if ( consumers == 0 && _released )
+    return;
+  // without consumers it drops every chunk, those of an earlier run or that a reader held at an earlier step too
+  const bool released_all = release();
 
   if ( consumers == 0 )
   {
     if ( _active )
       ilog( "The operation stage stops: no context consumes it" );
     _active = false;
+    _released = released_all;
     return;
   }
   _active = true;
+  _released = false;
 
   while ( !stopping() )
   {
@@ -259,7 +228,7 @@ void operation_stage::step()
   }
 }
 
-void operation_stage::release( bool all )
+bool operation_stage::release()
 {
   std::vector< std::string > dropped;
   std::vector< std::string > kept;
@@ -267,8 +236,8 @@ void operation_stage::release( bool all )
     pqxx::nontransaction tx( *_conn );
     const std::string lock_timeout = std::to_string( DROP_LOCK_TIMEOUT.count() ) + " ms";
     for ( const auto& row : tx.exec_params(
-        "SELECT chunk_table, dropped FROM hive.operation_stage_release( $1, $2, $3::INTERVAL, $4 )"
-        , _cap_bytes, LOOKAHEAD_BLOCKS, lock_timeout, all ) )
+        "SELECT chunk_table, dropped FROM hive.operation_stage_release( $1, $2, $3::INTERVAL )"
+        , _cap_bytes, LOOKAHEAD_BLOCKS, lock_timeout ) )
       ( row[ "dropped" ].as< bool >() ? dropped : kept ).push_back( row[ "chunk_table" ].as< std::string >() );
   }
 
@@ -277,6 +246,7 @@ void operation_stage::release( bool all )
   if ( !kept.empty() )
     ilog( "The operation stage keeps ${n} chunks a reader held for over ${ms} ms, to drop later: ${c}",
       ( "n", kept.size() )( "ms", DROP_LOCK_TIMEOUT.count() )( "c", joined( kept ) ) );
+  return kept.empty();
 }
 
 void operation_stage::load_chunk( int32_t first_block )

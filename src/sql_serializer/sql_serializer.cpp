@@ -14,6 +14,7 @@
 #include <hive/plugins/sql_serializer/sql_serializer_objects.hpp>
 #include <hive/plugins/sql_serializer/vacuum_cleaner.h>
 #include <hive/plugins/sql_serializer/contexts_compactor.hpp>
+#include <hive/plugins/sql_serializer/operation_stage.hpp>
 
 #include <hive/chain/util/impacted.hpp>
 #include <hive/chain/util/supplement_operations.hpp>
@@ -319,7 +320,7 @@ public:
     , contexts_compactor::settings _contexts_compaction_settings
     , massive_sync_vacuum::settings _massive_sync_vacuum
     , massive_sync_pacing::settings _massive_sync_pacing
-    , operation_stage::settings _operation_stage
+    , operation_stage::settings _operation_stage_settings
   )
   :   db_url{url},
       chain_db{_chain_db},
@@ -348,14 +349,15 @@ public:
                          _psql_massive_index_policy,
                          _index_build_deferral,
                          _massive_sync_vacuum,
-                         _massive_sync_pacing,
-                         _operation_stage),
+                         _massive_sync_pacing),
       _vacuum_cleaner( db_url ),
       _contexts_compactor( db_url, _contexts_compaction_settings )
   {
     HIVE_ADD_PLUGIN_INDEX(chain_db, account_ops_seq_index);
     _is_database_initialized = is_database_initialized();
     load_initial_db_data();
+    if ( _operation_stage_settings.enabled )
+      _operation_stage = std::make_unique< operation_stage >( db_url, _operation_stage_settings );
   }
 
   ~sql_serializer_plugin_impl()
@@ -443,6 +445,8 @@ public:
   bool _is_hfm_informed_about_starting = false;
   vacuum_cleaner _vacuum_cleaner;
   contexts_compactor _contexts_compactor;
+  /// null when psql-operation-stage is off; runs in massive sync and live alike, as long as a context consumes it
+  std::unique_ptr< operation_stage > _operation_stage;
   custom_json_type_cache _custom_json_cache;
 
   void log_statistics()
@@ -1038,7 +1042,7 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-massive-sync-vacuum-span-mb", appbase::bpo::value<uint32_t>()->default_value( massive_sync_vacuum::settings{}.span_mb ), "MB the tables psql-massive-sync-vacuum vacuums grow between its passes. 0 keeps a quarter of shared_buffers. A shorter span freezes pages before applications close to the head read them, so they do not dirty them again setting hint bits, at the cost of more passes and more WAL")
                     ("psql-massive-sync-pacing", appbase::bpo::value<bool>()->default_value( massive_sync_pacing::settings{}.enabled ), "during a massive sync hived pauses dumping blocks while a context registered with hive.app_set_massive_sync_pacing, and not in its live stage (attached or detached), trails the head committed by hive.end_massive_sync by more than its maximum lead, until it is within 75% of it. false ignores the registrations")
                     ("psql-massive-sync-pacing-max-pause", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( massive_sync_pacing::settings{}.max_pause.count() ) ), "seconds a context registered for massive sync pacing may hold block dumping without a break before it is ignored, with a warning, until it is back within 75% of its maximum lead")
-                    ("psql-operation-stage", appbase::bpo::value<bool>()->default_value( operation_stage::settings{}.enabled ), "during a massive sync hived stages, once, the operations of the 10,000-block ranges that the contexts that called hive.app_attach_staged_operations, and are not in their live stage (attached or detached), are about to read: each range into an UNLOGGED chunk loaded by COPY FREEZE, dropped once every such context passed it. Without such contexts it does nothing. false never stages, so those contexts read hafd.operations themselves")
+                    ("psql-operation-stage", appbase::bpo::value<bool>()->default_value( operation_stage::settings{}.enabled ), "hived stages, once, the operations of the 10,000-block ranges that the contexts that called hive.app_attach_staged_operations, and are not in their live stage (attached or detached), are about to read: each range into an UNLOGGED chunk loaded by COPY FREEZE, dropped once every such context passed it. Without such contexts it only checks for them every 2 s. false never stages, so those contexts read hafd.operations themselves")
                     ("psql-operation-stage-cap-mb", appbase::bpo::value<uint32_t>()->default_value( operation_stage::settings{}.cap_mb ), "MB the chunks of psql-operation-stage may take; a context that needs more is ignored, and reads hafd.operations itself, until it catches up. 0 takes 3% of shared_buffers")
                     ;
 }
@@ -1141,6 +1145,7 @@ void sql_serializer_plugin::plugin_shutdown()
   ilog("Flushing left data...");
 
   my->disconnect_signals();
+  my->_operation_stage.reset();
 
   ilog("Done. Connection closed");
 }

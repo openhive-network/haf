@@ -1127,7 +1127,7 @@ Clears the registration made with `hive.app_set_massive_sync_pacing`; `hived` st
 
 #### hive.app_attach_staged_operations( _context, _first_block, _last_block )
 Returns a temporary view, `pg_temp.staged_operations_<_context>`, over the operations of blocks `_first_block.._last_block` that
-`hived` staged during a massive sync (see `psql-operation-stage` in src/sql_serializer/README.md), or `NULL`: the application then
+`hived` staged for the contexts in their massive sync (see `psql-operation-stage` in src/sql_serializer/README.md), or `NULL`: the application then
 stages the range itself from `hafd.operations`, as it would without the stage. It returns `NULL` whenever a 10,000-block chunk
 covering the range is missing, not loaded yet (a load is visible only once it commits), past the committed head, being dropped, or
 not vouched for by `hafd.operation_stage_chunks` (truncated, or emptied by a crash); it never waits for `hived`.

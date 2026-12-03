@@ -13,26 +13,24 @@
 typedef struct pg_conn PGconn;
 typedef struct pg_cancel PGcancel;
 
-namespace appbase
-{
-  class application;
-}
-
 namespace hive { namespace plugins { namespace sql_serializer {
 
 /**
- * hived's stager of the shared operation stage (src/hive_fork_manager/operation_stage.sql). During a massive sync it
- * loads, ahead of the consumers (the contexts that called hive.app_attach_staged_operations and are not live, attached
- * or detached), the 10,000-block chunks of hafd.operations they are about to read, and drops the chunks every consumer
- * has passed, as hive.operation_stage_next_chunk and hive.operation_stage_release decide under the byte cap.
+ * hived's stager of the shared operation stage (src/hive_fork_manager/operation_stage.sql). It loads, ahead of the
+ * consumers (the contexts that called hive.app_attach_staged_operations and are not live, attached or detached), the
+ * 10,000-block chunks of hafd.operations they are about to read, and drops the chunks every consumer has passed, as
+ * hive.operation_stage_next_chunk and hive.operation_stage_release decide under the byte cap. It serves the consumers'
+ * massive sync, not hived's: it runs the same while hived is in a massive sync or live, and once no consumer is left
+ * it drops every chunk.
  *
  * A chunk is loaded in the transaction that creates it, by COPY FREEZE streamed from a second connection, as the
  * copy-back of hafd.account_operations is, so its rows are frozen from the start. A DROP waits at most DROP_LOCK_TIMEOUT
  * for the chunk's readers; a chunk it cannot lock is dropped by a later step.
  *
- * A step runs on a thread and connections of its own, after a batch the writers committed and at most every
- * STEP_INTERVAL, so the writers never wait for it. Without consumers a step loads nothing and logs nothing. A failed
- * step is logged and its connections dropped; the next step retries, and an application finds no chunk meanwhile.
+ * A step runs every STEP_INTERVAL on a thread and connections of its own, so the writers, in massive sync or live,
+ * never wait for it. Without consumers, once every chunk is dropped, a step only reads the consumers and logs nothing.
+ * A failed step is logged and its connections dropped; the next step retries, and an application finds no chunk
+ * meanwhile.
  */
 class operation_stage
 {
@@ -52,19 +50,12 @@ public:
   static constexpr std::chrono::seconds STEP_INTERVAL{ 2 };
 
   /// Starts the stager's thread.
-  operation_stage( std::string db_url, appbase::application& app, settings stage_settings );
+  operation_stage( std::string db_url, settings stage_settings );
   /// Cancels a step in progress and stops the thread, leaving the chunks for the consumers to use on the next start.
   ~operation_stage();
 
   operation_stage( const operation_stage& ) = delete;
   operation_stage& operator=( const operation_stage& ) = delete;
-
-  /// Reports that the writers committed a batch. Never waits for a step.
-  void on_batch_dumped();
-
-  /// Stops the thread and, unless hived is shutting down, drops every chunk: the massive sync that loads them ended.
-  /// A chunk a reader holds, or a failed drop, is logged and left to the next massive sync's stager.
-  void finish();
 
 private:
   struct pg_connection_closer
@@ -86,16 +77,15 @@ private:
   void connect_if_needed( bool for_loading );
   void drop_connections();
   void read_cap();
-  void release( bool all );
+  /// Whether it dropped every chunk it tried to.
+  bool release();
   void load_chunk( int32_t first_block );
 
   const std::string _db_url;
-  appbase::application& _app;
   const settings _settings;
 
   std::mutex _mutex;
   std::condition_variable _cv;
-  bool _requested = false;
   bool _stopping = false;
   // set and reset by the stager's thread under _mutex, so stop() can cancel their queries
   std::unique_ptr< pqxx::connection > _conn;
@@ -104,12 +94,14 @@ private:
   pg_cancel_ptr _target_cancel;
   pg_cancel_ptr _source_cancel;
 
-  // used by the stager's thread, and by finish() once it is stopped
+  // used by the stager's thread only
   int64_t _cap_bytes = 0;
   // some consumers were read at the last step
   bool _active = false;
   // the consumers not retained under the cap at the last step
   int64_t _ignored = 0;
+  // no consumers were read, and no chunk was left, at the last step: until a consumer appears, a step drops nothing
+  bool _released = false;
 
   std::thread _thread;
 };
