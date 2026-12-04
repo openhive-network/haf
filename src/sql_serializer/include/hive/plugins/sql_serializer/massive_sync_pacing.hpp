@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hive/plugins/sql_serializer/massive_sync_lead.hpp>
+#include <hive/plugins/sql_serializer/massive_sync_release.hpp>
 
 #include <fc/time.hpp>
 
@@ -46,6 +47,14 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * do, and the context may trail by more blocks. Blocks dumped before this hived process started are not counted;
  * a context still behind them is bounded by the blocks alone.
  *
+ * A context is not paced while it processes no blocks (hive.massive_sync_contexts().processing_blocks): while it is
+ * finalizing, or in a massive stage after its first, which starts near the head, where applications restore their
+ * indexes before they process blocks again. Pacing waiting for such a context would only hold HAF back.
+ *
+ * Pacing ends, with a log line, once HAF's committed head is within release_distance blocks of the block the massive
+ * sync ends at (massive_sync_release), so that HAF reaches it and starts its index phase while the applications finish;
+ * the contexts are still logged. A pause holds the committed head, so it never ends by the release.
+ *
  * A context that holds a pause for max_pause without a break is ignored, with a warning, until it is back within its
  * low watermark, so a stopped application cannot stall hived. The contexts are read at most once per batch
  * committed since the last reading, and every POLL_INTERVAL during a pause, on a connection of its own;
@@ -68,13 +77,17 @@ public:
     // psql-massive-sync-pacing-dense-ops-per-block: a maximum lead of N blocks also allows N times this many
     // operations; 0 bounds the lead by the blocks alone
     uint32_t dense_operations_per_block = 20;
+    // psql-massive-sync-pacing-release-distance: pacing ends once HAF's head is within this many blocks of the block
+    // the massive sync ends at; 0 paces to the end
+    uint32_t release_distance = 2'000'000;
   };
 
   static constexpr int64_t LOW_WATERMARK_PERCENT = 75;
   static constexpr std::chrono::milliseconds POLL_INTERVAL{ 1'000 };
   static constexpr std::chrono::seconds SPREAD_LOG_INTERVAL{ 60 };
 
-  massive_sync_pacing( std::string db_url, appbase::application& app, settings pacing_settings );
+  /// sync_target reads the block the massive sync ends at (0: not known), for pacing_settings.release_distance.
+  massive_sync_pacing( std::string db_url, appbase::application& app, settings pacing_settings, massive_sync_release::target_reader sync_target );
 
   massive_sync_pacing( const massive_sync_pacing& ) = delete;
   massive_sync_pacing& operator=( const massive_sync_pacing& ) = delete;
@@ -96,6 +109,10 @@ private:
     int64_t current_block_num = 0;
     // blocks 0: registered no maximum lead, so it is not paced
     sql_serializer::max_lead max_lead;
+    // the current stage; empty before the context's first iteration
+    std::string stage;
+    // false: finalizing or restoring its indexes, so it is not paced
+    bool processing_blocks = true;
     int64_t head = 0;
     // the last block the context may be given now: head, or the operation stage's hold
     int64_t available = 0;
@@ -104,7 +121,8 @@ private:
     // how many blocks up to available hold max_lead.operations; nullopt: not counted, or blocks only
     std::optional< int64_t > operations_lead_blocks;
 
-    bool paced() const { return max_lead.blocks > 0; }
+    bool registered() const { return max_lead.blocks > 0; }
+    bool paced() const { return registered() && processing_blocks; }
     int64_t lag() const { return head - current_block_num; }
     int64_t lead() const { return available - current_block_num; }
     bool exceeds( int64_t percent ) const { return max_lead.exceeded_by( lead(), lead_operations, percent ); }
@@ -112,6 +130,8 @@ private:
     std::string describe_lead() const;
     /// e.g. "1000 blocks or 20000 operations (effective 6000 blocks)": the blocks the operations allow, when counted
     std::string describe_max_lead() const;
+    /// e.g. "stage MASSIVE_WITH_INDEXES", or "no stage yet"
+    std::string describe_stage() const;
   };
 
   bool read_lags( std::vector< context_lag >& lags );
@@ -126,6 +146,9 @@ private:
 
   dumped_operation_counts _dumped_operations;
 
+  const massive_sync_release _release;
+  bool _released = false;
+
   std::unique_ptr< pqxx::connection > _conn;
   bool _reading_failed = false;
 
@@ -136,6 +159,8 @@ private:
   // the contexts holding the current pause, with when each began holding it
   std::map< std::string, fc::time_point > _holding_since;
   std::set< std::string > _ignored;
+  // the registered contexts not paced because they process no blocks
+  std::set< std::string > _not_processing;
 
   bool _paused = false;
   fc::time_point _pause_start;

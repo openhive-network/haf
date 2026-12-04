@@ -982,10 +982,14 @@ The contexts a massive sync leaves behind: those not in their `live` stage, atta
 `head_block` committed by `hive.end_massive_sync` and the `available_block` the context may be given now: the head, or for a consumer
 the operation stage holds back, at or below its hold, `hive.operation_stage_hold( current_block_num )`. `hived` paces a massive
 sync from it, measuring each lead from `available_block`, and logs its spread, measuring each lag from the head.
+Each also has its current `stage` (NULL before its first iteration) and `processing_blocks`, FALSE while the context is finalizing
+(`hive.app_set_finalizing`) or in a massive stage other than the one of its stages furthest from the head. Such a stage starts near
+the head, where an application restores its indexes or finalizes before it processes blocks again (e.g. hivemind's
+`MASSIVE_WITH_INDEXES`), so `hived` does not pace the context meanwhile, whether or not it cleared its registration.
 
 #### hive.massive_sync_pacing_contexts()
-The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): those of `hive.massive_sync_contexts()` that registered a maximum lead,
-each with its `current_block_num`, `max_lead_blocks` and the `head_block` committed by `hive.end_massive_sync`.
+The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): those of `hive.massive_sync_contexts()` that registered a maximum lead
+and are processing blocks, each with its `current_block_num`, `max_lead_blocks` and the `head_block` committed by `hive.end_massive_sync`.
 
 #### hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ), hive.operation_stage_next_chunk( ... ), hive.operation_stage_create_chunk( _first_block ), hive.operation_stage_register_chunk( _first_block, _row_count ), hive.operation_stage_release( ... )
 `hived`'s stager of the shared operation stage (see `hive.app_attach_staged_operations`). `hive.operation_stage_consumers` lists
@@ -1135,7 +1139,9 @@ While the context is attached, not in its `live` stage, and trails the head comm
 75% of `_max_lead_blocks`. The lead is density-aware: `_max_lead_blocks` also allows `_max_lead_blocks` times hived's
 `psql-massive-sync-pacing-dense-ops-per-block` (default 20) operations, and the context holds the pause only while it trails by more than
 both, so in the sparse early chain it may trail by more blocks (see src/sql_serializer/README.md). A context that holds the pause for `psql-massive-sync-pacing-max-pause` seconds (default 1800) is ignored
-until it is back within 75%, so a stopped application cannot stall `hived`. Live sync is never paced, and `psql-massive-sync-pacing=false`
+until it is back within 75%, so a stopped application cannot stall `hived`. A context finalizing or in a massive stage after its first
+(`processing_blocks` of `hive.massive_sync_contexts()`) is not paced, and pacing ends `psql-massive-sync-pacing-release-distance`
+blocks (default 2,000,000) before the end of the massive sync. Live sync is never paced, and `psql-massive-sync-pacing=false`
 ignores every registration (see src/sql_serializer/README.md). `NULL` or `0` clears the registration; a negative value raises.
 Only a role that may act as the context's owner can call it. Nothing is registered by default. Example: `SELECT hive.app_set_massive_sync_pacing( 'hivemind_app', 3000000 );`
 

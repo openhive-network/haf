@@ -61,7 +61,8 @@ namespace hive::plugins::sql_serializer {
       indexation_state& operator=( indexation_state&& ) = delete;
       indexation_state( indexation_state&& ) = delete;
 
-      void on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add );
+      /// replay_target: the last block the replay applies, the block log's head or the block hived stops at
+      void on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add, uint32_t replay_target );
       void on_post_reindex( cached_data_t& cached_data, uint32_t last_block_num, uint32_t _stop_replay_at );
       void on_end_of_syncing( cached_data_t& cached_data, int last_block_num );
       void on_first_block( int last_block_num );
@@ -126,6 +127,8 @@ namespace hive::plugins::sql_serializer {
       const std::shared_ptr< insert_autovacuum_restorer > _insert_autovacuum;
       const massive_sync_vacuum::settings _massive_sync_vacuum;
       const massive_sync_pacing::settings _massive_sync_pacing;
+      /// where massive sync pacing's release is measured from in a replay; 0: not known
+      uint32_t _replay_target = 0;
 
       hive::chain::database::signal_connection_ptr _on_irreversible_block_conn;
       std::shared_ptr< data_dumper > _dumper;

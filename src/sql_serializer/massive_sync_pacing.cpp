@@ -11,13 +11,14 @@
 
 namespace hive { namespace plugins { namespace sql_serializer {
 
-massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::application& app, settings pacing_settings )
+massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::application& app, settings pacing_settings, massive_sync_release::target_reader sync_target )
   : _db_url( std::move( db_url ) )
   , _app( app )
   , _settings( pacing_settings )
+  , _release( pacing_settings.release_distance, std::move( sync_target ) )
 {
-  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind; a maximum lead of N blocks also allows N * ${d} operations; a context holding a pause for ${s} s is ignored; the contexts not live are logged every ${i} s",
-    ( "d", _settings.dense_operations_per_block )( "s", _settings.max_pause.count() )( "i", SPREAD_LOG_INTERVAL.count() ) );
+  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind, unless it processes no blocks (finalizing or restoring its indexes); a maximum lead of N blocks also allows N * ${d} operations; a context holding a pause for ${s} s is ignored; pacing ends ${r} blocks before the end of the massive sync (0: never); the contexts not live are logged every ${i} s",
+    ( "d", _settings.dense_operations_per_block )( "s", _settings.max_pause.count() )( "r", _settings.release_distance )( "i", SPREAD_LOG_INTERVAL.count() ) );
 }
 
 void massive_sync_pacing::on_batch_dispatched( int64_t first_block, int64_t last_block, int64_t operations )
@@ -49,6 +50,11 @@ std::string massive_sync_pacing::context_lag::describe_max_lead() const
   return text.str();
 }
 
+std::string massive_sync_pacing::context_lag::describe_stage() const
+{
+  return stage.empty() ? "no stage yet" : "stage " + stage;
+}
+
 void massive_sync_pacing::on_batch_dumped( uint32_t block_num )
 {
   _dumped_block_num.store( block_num );
@@ -60,6 +66,18 @@ void massive_sync_pacing::wait_for_registered_contexts()
   if ( dumped_block_num == _checked_block_num )
     return;
   _checked_block_num = dumped_block_num;
+
+  if ( !_released )
+  {
+    if ( const auto target = _release.reached_target( dumped_block_num ) )
+    {
+      _released = true;
+      ilog( "Massive sync pacing ends: HAF's head ${h} is within ${d} blocks of block ${t}, where this massive sync ends, so HAF goes on to it while the contexts finish; they are still logged",
+        ( "h", dumped_block_num )( "d", _release.distance() )( "t", *target ) );
+    }
+  }
+  if ( _released && fc::time_point::now() - _spread_logged_at < fc::seconds( SPREAD_LOG_INTERVAL.count() ) )
+    return;
 
   std::vector< context_lag > lags;
   for ( ;; )
@@ -73,7 +91,7 @@ void massive_sync_pacing::wait_for_registered_contexts()
     }
 
     const auto now = fc::time_point::now();
-    const auto holding = holding_contexts( lags, now );
+    const auto holding = _released ? std::vector< context_lag >{} : holding_contexts( lags, now );
     const bool pause_starts_or_ends = _paused == holding.empty();
     const bool spread_due = pause_starts_or_ends || now - _spread_logged_at >= fc::seconds( SPREAD_LOG_INTERVAL.count() );
     if ( holding.empty() )
@@ -115,7 +133,7 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
     if ( !_conn )
       _conn = std::make_unique< pqxx::connection >( _db_url );
     pqxx::nontransaction tx( *_conn );
-    for ( const auto& row : tx.exec( "SELECT name, current_block_num, max_lead_blocks, head_block, available_block FROM hive.massive_sync_contexts()" ) )
+    for ( const auto& row : tx.exec( "SELECT name, current_block_num, max_lead_blocks, head_block, available_block, stage, processing_blocks FROM hive.massive_sync_contexts()" ) )
     {
       context_lag lag;
       lag.name = row[ "name" ].as< std::string >();
@@ -124,6 +142,8 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
       lag.max_lead.operations = lag.max_lead.blocks * _settings.dense_operations_per_block;
       lag.head = row[ "head_block" ].as< int64_t >();
       lag.available = row[ "available_block" ].as< int64_t >();
+      lag.stage = row[ "stage" ].as< std::string >( "" );
+      lag.processing_blocks = row[ "processing_blocks" ].as< bool >();
       lags.push_back( std::move( lag ) );
     }
   }
@@ -158,9 +178,20 @@ std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_con
 
   for ( const auto& lag : lags )
   {
-    if ( !lag.paced() )
+    if ( !lag.registered() )
       continue;
     listed.insert( lag.name );
+
+    if ( !lag.processing_blocks )
+    {
+      if ( _not_processing.insert( lag.name ).second )
+        ilog( "Massive sync pacing does not pace context ${c}: at block ${b}, in its ${s}, it is finalizing or restoring its indexes and processes no blocks",
+          ( "c", lag.name )( "b", lag.current_block_num )( "s", lag.describe_stage() ) );
+      continue;
+    }
+    if ( _not_processing.erase( lag.name ) )
+      ilog( "Massive sync pacing paces context ${c} again: at block ${b}, in its ${s}, it processes blocks",
+        ( "c", lag.name )( "b", lag.current_block_num )( "s", lag.describe_stage() ) );
 
     if ( _ignored.count( lag.name ) )
     {
@@ -183,8 +214,8 @@ std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_con
     const fc::time_point since = was_holding != _holding_since.end() ? was_holding->second : now;
     if ( now - since >= fc::seconds( _settings.max_pause.count() ) )
     {
-      wlog( "Massive sync pacing ignores context ${c}: it has held block dumping for ${t} s at block ${b}, ${l} behind block ${a}, the last it may be given (HAF's head ${h}, max lead ${m}); it is paced again once within ${w}% of either",
-        ( "c", lag.name )( "t", ( now - since ).to_seconds() )( "b", lag.current_block_num )( "l", lag.describe_lead() )( "a", lag.available )
+      wlog( "Massive sync pacing ignores context ${c}: it has held block dumping for ${t} s at block ${b}, in its ${s}, ${l} behind block ${a}, the last it may be given (HAF's head ${h}, max lead ${m}); it is paced again once within ${w}% of either",
+        ( "c", lag.name )( "t", ( now - since ).to_seconds() )( "b", lag.current_block_num )( "s", lag.describe_stage() )( "l", lag.describe_lead() )( "a", lag.available )
         ( "h", lag.head )( "m", lag.describe_max_lead() )( "w", LOW_WATERMARK_PERCENT ) );
       _ignored.insert( lag.name );
       continue;
@@ -197,6 +228,8 @@ std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_con
   // a context no longer registered or syncing is forgotten
   for ( auto it = _ignored.begin(); it != _ignored.end(); )
     it = listed.count( *it ) ? std::next( it ) : _ignored.erase( it );
+  for ( auto it = _not_processing.begin(); it != _not_processing.end(); )
+    it = listed.count( *it ) ? std::next( it ) : _not_processing.erase( it );
 
   _holding_since = std::move( holding_since );
   return holding;
@@ -246,7 +279,7 @@ void massive_sync_pacing::log_spread( const std::vector< context_lag >& lags, fc
     if ( lag != lags.begin() )
       contexts << ", ";
     contexts << lag->name << " at " << lag->current_block_num << " (lag " << lag->lag();
-    if ( lag->paced() )
+    if ( lag->registered() )
       contexts << ", lead " << lag->describe_lead() << ", max lead " << lag->describe_max_lead();
     contexts << ")";
   }

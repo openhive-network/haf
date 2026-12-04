@@ -38,6 +38,7 @@ ADD_LIBRARY(
     vacuum_cleaner.cpp
     massive_sync_vacuum.cpp
     massive_sync_lead.cpp
+    massive_sync_release.cpp
     massive_sync_pacing.cpp
     operation_stage.cpp
     copy_stream.cpp

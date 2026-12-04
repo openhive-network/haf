@@ -247,7 +247,8 @@ indexation_state::indexation_state(
 }
 
 void
-indexation_state::on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add ) {
+indexation_state::on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add, uint32_t replay_target ) {
+  _replay_target = replay_target;
   switch ( get_state() ) {
     case INDEXATION::P2P:
     case INDEXATION::LIVE:
@@ -440,6 +441,8 @@ indexation_state::update_state(
           , _insert_autovacuum
           , _massive_sync_vacuum
           , _massive_sync_pacing
+          // the network head, estimated from the head block's time
+          , [this]{ return _chain_db.head_block_num() + expected_number_of_blocks_to_sync(); }
           , use_synchronous_mode
         );
       }
@@ -483,6 +486,7 @@ indexation_state::update_state(
           , _insert_autovacuum
           , _massive_sync_vacuum
           , _massive_sync_pacing
+          , [target = _replay_target]{ return target; }
           , use_synchronous_mode
         );
       }
