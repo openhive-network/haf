@@ -199,7 +199,7 @@ $BODY$
 --        database for the next block (for drivers that idle on their own
 --        connection, see Readme: block processing drivers).
 -- _block_limit: highest block that may be delivered; NULL computes it from the
---        application registry (hive.app_dependencies_block_limit).
+--        application registry and the operation stage (hive.app_block_limit).
 -- Paused applications (hive.app_pause) get NULL.
 -- The wait runs inside the caller's transaction; hive.app_next_iteration, which
 -- gets its blocks from this function, defers it and commits before it waits
@@ -217,7 +217,7 @@ DECLARE
     __result hive.blocks_range;
 BEGIN
     PERFORM hive.app_enter_contexts_gate();
-    __block_limit := COALESCE( _block_limit, hive.app_dependencies_block_limit( _context_names ) );
+    __block_limit := COALESCE( _block_limit, hive.app_block_limit( _context_names ) );
     __result := hive.app_find_next_block( _context_names, _wait, __block_limit );
 
     IF __result.first_block > __result.last_block THEN

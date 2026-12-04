@@ -28,9 +28,12 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * LOW_WATERMARK_PERCENT of its maximum lead. The contexts are those not in their live stage, attached or detached, read with
  * hive.massive_sync_contexts(), which also returns those that registered no maximum lead.
  *
- * The lead is measured against the committed head, which applications can process, so a pause never waits
- * for blocks they cannot see yet. The batches already handed to the writers when a pause begins are still
- * written, so the head can overshoot the maximum lead by them.
+ * The lead is measured against the last block the context may be given now: the committed head, which applications
+ * can process, or for a consumer the operation stage holds back the last staged chunk boundary below it
+ * (hive.operation_stage_hold, at most 19,999 blocks behind the head; a consumer that read past it on its own is
+ * measured from the head). So a pause never waits for blocks the context cannot be given yet, and the head stays
+ * within the maximum lead plus that hold. The batches already handed to the
+ * writers when a pause begins are still written, so the head can overshoot the maximum lead by them.
  *
  * A context that holds a pause for max_pause without a break is ignored, with a warning, until it is back within its
  * low watermark, so a stopped application cannot stall hived. The contexts are read at most once per batch
@@ -76,9 +79,12 @@ private:
     // 0: registered no maximum lead, so it is not paced
     int64_t max_lead = 0;
     int64_t head = 0;
+    // the last block the context may be given now: head, or the operation stage's hold
+    int64_t available = 0;
 
     bool paced() const { return max_lead > 0; }
-    int64_t lead() const { return head - current_block_num; }
+    int64_t lag() const { return head - current_block_num; }
+    int64_t lead() const { return available - current_block_num; }
     int64_t low_watermark() const { return max_lead * LOW_WATERMARK_PERCENT / 100; }
   };
 

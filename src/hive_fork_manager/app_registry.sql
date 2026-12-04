@@ -316,6 +316,27 @@ END;
 $BODY$
 ;
 
+-- Highest block hive.app_next_iteration and hive.app_next_block give _contexts: the
+-- lowest of hive.app_dependencies_block_limit and hive.operation_stage_hold of those
+-- of them that consume the operation stage (hive.operation_stage_consumer_contexts).
+-- NULL when neither limits them.
+CREATE OR REPLACE FUNCTION hive.app_block_limit( _contexts hive.contexts_group )
+    RETURNS INTEGER
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+BEGIN
+    RETURN LEAST(
+          hive.app_dependencies_block_limit( _contexts )
+        , ( SELECT MIN( hive.operation_stage_hold( c.current_block_num ) )
+            FROM hive.operation_stage_consumer_contexts() c
+            WHERE c.name = ANY( _contexts::TEXT[] ) )
+    );
+END;
+$BODY$
+;
+
 -- Name of the registered application _context belongs to, NULL when it belongs to
 -- none. hive.app_remove_context takes the context out of that application (and
 -- unregisters it when it was its last context), so an uninstall script removing a
