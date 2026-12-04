@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <pqxx/pqxx>
 
@@ -46,6 +47,10 @@ public:
   static constexpr int64_t CAP_PERCENT = 3;
   // the stage covers the chunks up to this many blocks past the fastest consumer's
   static constexpr int32_t LOOKAHEAD_BLOCKS = 20'000;
+  // hysteresis: an ignored consumer is retained again only once it needs this many blocks' worth of chunks less than
+  // the cap, or no more than the consumer that needs least; more than massive sync pacing's band of a 100,000-block
+  // max lead (25,000 blocks), so a consumer paced within it is not retained and ignored by turns
+  static constexpr int32_t RETAIN_MARGIN_BLOCKS = 30'000;
   static constexpr std::chrono::milliseconds DROP_LOCK_TIMEOUT{ 1'000 };
   static constexpr std::chrono::seconds STEP_INTERVAL{ 2 };
 
@@ -80,6 +85,8 @@ private:
   /// Whether it dropped every chunk it tried to.
   bool release();
   void load_chunk( int32_t first_block );
+  /// _ignored as an SQL TEXT[] literal.
+  std::string ignored_array( pqxx::transaction_base& tx ) const;
 
   const std::string _db_url;
   const settings _settings;
@@ -98,8 +105,8 @@ private:
   int64_t _cap_bytes = 0;
   // some consumers were read at the last step
   bool _active = false;
-  // the consumers not retained under the cap at the last step
-  int64_t _ignored = 0;
+  // the consumers not retained under the cap at the last step, by name
+  std::vector< std::string > _ignored;
   // no consumers were read, and no chunk was left, at the last step: until a consumer appears, a step drops nothing
   bool _released = false;
 

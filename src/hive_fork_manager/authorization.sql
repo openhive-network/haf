@@ -299,11 +299,11 @@ GRANT EXECUTE ON FUNCTION
     , hive.operation_stage_op_types()
     , hive.operation_stage_consumer_contexts()
     , hive.operation_stage_front( _lookahead_blocks INTEGER )
-    , hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
-    , hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    , hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[], _margin_blocks INTEGER )
+    , hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[], _margin_blocks INTEGER )
     , hive.operation_stage_create_chunk( _first_block INTEGER )
     , hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
-    , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN )
+    , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN, _ignored TEXT[], _margin_blocks INTEGER )
     , hive.are_indexes_restored()
     , hive.are_fk_dropped()
     , hive.check_owner( _context hafd.context_name, _context_owner TEXT )
@@ -385,10 +385,10 @@ REVOKE EXECUTE ON FUNCTION
     , hive.initialize_extension_data()
     , hive.wait_for_contexts( _tail_size INTEGER )
     , hive.prune_blocks_data( _tail_size INTEGER )
-    , hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+    , hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[], _margin_blocks INTEGER )
     , hive.operation_stage_create_chunk( _first_block INTEGER )
     , hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
-    , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN )
+    , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN, _ignored TEXT[], _margin_blocks INTEGER )
 FROM hive_applications_group;
 
 REVOKE EXECUTE ON PROCEDURE
