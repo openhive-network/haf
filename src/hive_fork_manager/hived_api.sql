@@ -855,8 +855,13 @@ $BODY$;
 -- last block the context may be given now: the head, or below it for a consumer the operation stage holds back
 -- (hive.operation_stage_hold). A consumer past its hold, which reads beyond it on its own, gets the head. The furthest
 -- behind first.
+-- stage is the context's current stage (NULL before its first iteration). processing_blocks is FALSE while the context
+-- is finalizing (hive.app_set_finalizing) or in a massive stage other than the one of its stages furthest from the
+-- head: such a stage starts near the head, where an application restores its indexes or finalizes before it
+-- processes blocks again (e.g. hivemind's MASSIVE_WITH_INDEXES), so hived does not pace the context meanwhile.
 CREATE OR REPLACE FUNCTION hive.massive_sync_contexts()
-    RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER, available_block INTEGER )
+    RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER, available_block INTEGER
+                 , stage TEXT, processing_blocks BOOLEAN )
     LANGUAGE plpgsql
     STABLE
 AS
@@ -865,6 +870,11 @@ BEGIN
     RETURN QUERY
     SELECT ctx.name::TEXT, ctx.current_block_num, NULLIF( ctx.massive_sync_max_lead, 0 ), hs.head_block
         , CASE WHEN h.hold >= ctx.current_block_num THEN h.hold ELSE hs.head_block END
+        , ((ctx.loop).current_stage).name::TEXT
+        , NOT ctx.is_finalizing AND NOT EXISTS (
+              SELECT 1 FROM UNNEST( ctx.stages ) s
+              WHERE s.min_head_block_distance > ((ctx.loop).current_stage).min_head_block_distance
+          )
     FROM hafd.contexts ctx
     CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
     CROSS JOIN LATERAL (
@@ -876,7 +886,7 @@ END;
 $BODY$;
 
 -- The contexts hived paces a massive sync for (hive.app_set_massive_sync_pacing): those of
--- hive.massive_sync_contexts() that registered a maximum lead.
+-- hive.massive_sync_contexts() that registered a maximum lead and are processing blocks.
 CREATE OR REPLACE FUNCTION hive.massive_sync_pacing_contexts()
     RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER )
     LANGUAGE plpgsql
@@ -887,7 +897,7 @@ BEGIN
     RETURN QUERY
     SELECT c.name, c.current_block_num, c.max_lead_blocks, c.head_block
     FROM hive.massive_sync_contexts() c
-    WHERE c.max_lead_blocks > 0
+    WHERE c.max_lead_blocks > 0 AND c.processing_blocks
     ORDER BY c.current_block_num, c.name;
 END;
 $BODY$;

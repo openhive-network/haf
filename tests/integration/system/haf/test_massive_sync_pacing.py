@@ -45,6 +45,10 @@ WAITING_START_BLOCK = 110_000_000
 # The generated blocks hold about one operation each, so at this density the operations MAX_LEAD allows span far
 # more blocks than are replayed: the chain is sparse throughout.
 SPARSE_CHAIN_DENSE_OPS_PER_BLOCK = 100
+RELEASE_LINE = "Massive sync pacing ends: HAF's head "
+# the committed head at which the release test's pacing ends, well before the end of the replay
+RELEASE_HEAD = 10_000
+NOT_PACED_LINE = f"Massive sync pacing does not pace context {CONTEXT}: "
 
 
 # test-tools' NodeConfig has no member for the option, so it goes to hived on the command line. The class is built
@@ -56,9 +60,11 @@ _NodeArgumentsWithPacing = type(
         "__annotations__": {
             "psql_massive_sync_pacing": str | None,
             "psql_massive_sync_pacing_dense_ops_per_block": str | None,
+            "psql_massive_sync_pacing_release_distance": str | None,
         },
         "psql_massive_sync_pacing": None,
         "psql_massive_sync_pacing_dense_ops_per_block": None,
+        "psql_massive_sync_pacing_release_distance": None,
     },
 )
 
@@ -83,12 +89,29 @@ def hived_paces_by_density() -> bool:
     return "--psql-massive-sync-pacing-dense-ops-per-block" in hived_help()
 
 
-def block_lead_arguments() -> tt.NodeArguments | None:
+def hived_releases_pacing() -> bool:
+    """Whether the hived under test ends pacing near the end of a massive sync (psql-massive-sync-pacing-release-distance)."""
+    return "--psql-massive-sync-pacing-release-distance" in hived_help()
+
+
+def pacing_to_the_end() -> str | None:
+    """The release distance that paces the whole replay, which is far shorter than the default distance; none for a
+    hived that paces to the end anyway."""
+    return "0" if hived_releases_pacing() else None
+
+
+def block_lead_arguments(
+    release_distance: str | None = None,
+) -> tt.NodeArguments | None:
     """Arguments that bound the lead by the blocks alone, which the generated blocks, nearly empty, need to be paced at
-    all; none for a hived whose lead is in blocks only anyway."""
+    all, and pace the whole replay unless release_distance is given; none for a hived that does both anyway."""
     if not hived_paces_by_density():
         return None
-    return _NodeArgumentsWithPacing(psql_massive_sync_pacing_dense_ops_per_block="0")
+    return _NodeArgumentsWithPacing(
+        psql_massive_sync_pacing_dense_ops_per_block="0",
+        psql_massive_sync_pacing_release_distance=release_distance
+        or pacing_to_the_end(),
+    )
 
 
 def create_block_log() -> tuple[tt.InitNode, int]:
@@ -344,7 +367,8 @@ def test_massive_sync_does_not_hold_a_context_in_a_sparse_chain(
             arguments=_NodeArgumentsWithPacing(
                 psql_massive_sync_pacing_dense_ops_per_block=str(
                     SPARSE_CHAIN_DENSE_OPS_PER_BLOCK
-                )
+                ),
+                psql_massive_sync_pacing_release_distance=pacing_to_the_end(),
             ),
         )
     finally:
@@ -395,4 +419,112 @@ def test_massive_sync_pacing_off_ignores_registrations(haf_node: HafNode) -> Non
     log = (haf_node.directory / "stderr.log").read_text(errors="replace")
     assert "Massive sync pacing" not in log, (
         "hived paced the replay with psql-massive-sync-pacing off"
+    )
+
+
+def test_massive_sync_pacing_ends_near_the_end_of_the_replay(
+    haf_node: HafNode,
+) -> None:
+    """
+    Pacing ends once the committed head is within psql-massive-sync-pacing-release-distance of the replay's last
+    block: the replay pauses for the slow application before, and afterwards runs to its end, leaving the application
+    behind.
+    """
+    if not hived_releases_pacing():
+        pytest.skip(
+            "the hived under test paces to the end of a massive sync (no --psql-massive-sync-pacing-release-distance option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+    engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    register_mock_app(engine)
+
+    leads: list[int] = []
+    errors: list[Exception] = []
+    app = threading.Thread(
+        target=process_blocks_slowly, args=(engine, stop_block, leads, errors)
+    )
+    app.start()
+
+    # WHEN
+    try:
+        replay(
+            haf_node,
+            init_node,
+            stop_block,
+            arguments=block_lead_arguments(
+                release_distance=str(stop_block - RELEASE_HEAD)
+            ),
+        )
+    finally:
+        app.join()
+    if errors:
+        raise errors[0]
+
+    # THEN
+    engine.dispose()
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    before_release, released, after_release = log.partition(RELEASE_LINE)
+    assert released, "pacing never ended"
+    release_head = int(after_release.split(" ", 1)[0])
+    assert RELEASE_HEAD <= release_head < stop_block, (
+        f"pacing ended at HAF's head {release_head}, not from {RELEASE_HEAD}"
+    )
+    assert f"of block {stop_block}, where this massive sync ends" in after_release, (
+        "pacing did not end measured from the replay's last block"
+    )
+    assert PAUSE_LINE in before_release, (
+        "the replay never paused for the registered context before pacing ended"
+    )
+    assert PAUSE_LINE not in after_release, "the replay paused after pacing ended"
+    assert max(leads) > LEAD_BOUND, (
+        f"the committed head ran at most {max(leads)} blocks ahead of the registered context after pacing ended"
+    )
+
+
+def test_massive_sync_does_not_wait_for_a_context_restoring_its_indexes(
+    haf_node: HafNode,
+) -> None:
+    """
+    A registered context in a massive stage after its first, which applications enter near the head to restore their
+    indexes (hivemind's MASSIVE_WITH_INDEXES), processes no blocks: a replay does not pause for it, though it never
+    advances.
+    """
+    if not hived_releases_pacing():
+        pytest.skip(
+            "the hived under test paces contexts restoring their indexes (no --psql-massive-sync-pacing-release-distance option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+    engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    register_mock_app(engine)
+    with engine.connect() as conn:
+        conn.execute(
+            text(
+                "UPDATE hafd.contexts"
+                " SET stages = ARRAY[ hive.stage( 'MASSIVE_WITHOUT_INDEXES', 3000000, 1000 ), hive.stage( 'MASSIVE_WITH_INDEXES', 2000000, 1000 ), hafd.live_stage() ]"
+                "   , loop.current_stage = hive.stage( 'MASSIVE_WITH_INDEXES', 2000000, 1000 )"
+                " WHERE name = :context"
+            ),
+            {"context": CONTEXT},
+        )
+
+    # WHEN
+    replay(haf_node, init_node, stop_block, arguments=block_lead_arguments())
+    wait_for_committed_head(engine, stop_block)
+
+    # THEN
+    engine.dispose()
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    assert f"{NOT_PACED_LINE}at block 0, in its stage MASSIVE_WITH_INDEXES" in log, (
+        "hived did not report that it does not pace the context restoring its indexes"
+    )
+    assert PAUSE_LINE not in log, (
+        "the replay paused for a context restoring its indexes"
     )

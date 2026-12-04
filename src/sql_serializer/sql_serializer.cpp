@@ -947,9 +947,9 @@ void sql_serializer_plugin_impl::on_pre_reindex(const reindex_notification& note
   ilog("Entering a reindex init...");
 
   if ( note.args.stop_replay_at ) {
-    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, ( note.args.stop_replay_at - _last_block_num ) );
+    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, ( note.args.stop_replay_at - _last_block_num ), note.max_block_number );
   } else {
-    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, 0 );
+    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, 0, note.max_block_number );
   }
   ilog("Leaving a reindex init...");
 }
@@ -1042,6 +1042,7 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-massive-sync-vacuum-span-mb", appbase::bpo::value<uint32_t>()->default_value( massive_sync_vacuum::settings{}.span_mb ), "MB the tables psql-massive-sync-vacuum vacuums grow between its passes. 0 keeps a quarter of shared_buffers. A shorter span freezes pages before applications close to the head read them, so they do not dirty them again setting hint bits, at the cost of more passes and more WAL")
                     ("psql-massive-sync-pacing", appbase::bpo::value<bool>()->default_value( massive_sync_pacing::settings{}.enabled ), "during a massive sync hived pauses dumping blocks while a context registered with hive.app_set_massive_sync_pacing, and not in its live stage (attached or detached), trails the head committed by hive.end_massive_sync by more than its maximum lead, until it is within 75% of it. false ignores the registrations")
                     ("psql-massive-sync-pacing-max-pause", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( massive_sync_pacing::settings{}.max_pause.count() ) ), "seconds a context registered for massive sync pacing may hold block dumping without a break before it is ignored, with a warning, until it is back within 75% of its maximum lead")
+                    ("psql-massive-sync-pacing-release-distance", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.release_distance ), "massive sync pacing ends once HAF's head is within this many blocks of the block the massive sync ends at: the block log's head, or the block hived stops at, in a replay; the network head, estimated from the head block's time, in a P2P sync. So HAF reaches it, and starts its index phase, while the paced contexts finish. 0 paces to the end")
                     ("psql-massive-sync-pacing-dense-ops-per-block", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.dense_operations_per_block ), "a context's maximum lead of N blocks for massive sync pacing also allows N times this many operations (rows of hafd.operations) in the blocks it trails by: it holds block dumping only while it trails by more than both, and is within 75% of its maximum lead once within 75% of either. So the blocks bound the lead where the chain has more operations per block than this, and in its sparse early range the context may trail by more blocks. 0 bounds the lead by the blocks alone")
                     ("psql-operation-stage", appbase::bpo::value<bool>()->default_value( operation_stage::settings{}.enabled ), "hived stages, once, the operations of the 10,000-block ranges that the contexts that called hive.app_attach_staged_operations, and are not in their live stage (attached or detached), are about to read: each range into an UNLOGGED chunk loaded by COPY FREEZE, dropped once every such context passed it. While hived dumps a massive sync, those contexts are given blocks only up to the last staged chunk boundary below its head. Without such contexts it only checks for them every 2 s. false never stages, so those contexts read hafd.operations themselves")
                     ("psql-operation-stage-cap-mb", appbase::bpo::value<uint32_t>()->default_value( operation_stage::settings{}.cap_mb ), "MB the chunks of psql-operation-stage may take; a context that needs more is ignored, and reads hafd.operations itself, until it catches up. 0 takes 3% of shared_buffers")
@@ -1102,6 +1103,7 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
           options["psql-massive-sync-pacing"].as<bool>()
         , std::chrono::seconds( options["psql-massive-sync-pacing-max-pause"].as<uint32_t>() )
         , options["psql-massive-sync-pacing-dense-ops-per-block"].as<uint32_t>()
+        , options["psql-massive-sync-pacing-release-distance"].as<uint32_t>()
       }
     , operation_stage::settings{
           options["psql-operation-stage"].as<bool>()
