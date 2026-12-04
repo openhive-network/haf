@@ -198,6 +198,10 @@ SHELL ["/bin/bash", "-c"]
 # Get everything from cwd as sources to be built.
 COPY --chown=hived:users . /home/hived/source
 
+# The commit a source tree exported without .git (AIDEV's publish) is of, read by cmake/git_export_revision.cmake.
+ARG AIDEV_COMMIT_SHA
+ARG AIDEV_COMMIT_DATE
+
 RUN <<-EOF
   set -e
 
@@ -399,18 +403,22 @@ ARG GIT_CURRENT_BRANCH
 ARG GIT_LAST_LOG_MESSAGE
 ARG GIT_LAST_COMMITTER
 ARG GIT_LAST_COMMIT_DATE
+# What AIDEV's publish passes instead of the GIT_* arguments, which hive's build_instance.sh reads from the checkout.
+ARG AIDEV_COMMIT_SHA
+ARG AIDEV_COMMIT_BRANCH
+ARG AIDEV_COMMIT_DATE
 LABEL org.opencontainers.image.created="$BUILD_TIME"
 LABEL org.opencontainers.image.url="https://hive.io/"
 LABEL org.opencontainers.image.documentation="https://gitlab.syncad.com/hive/haf"
 LABEL org.opencontainers.image.source="https://gitlab.syncad.com/hive/haf"
 #LABEL org.opencontainers.image.version="${VERSION}"
-LABEL org.opencontainers.image.revision="$GIT_COMMIT_SHA"
+LABEL org.opencontainers.image.revision="${GIT_COMMIT_SHA:-${AIDEV_COMMIT_SHA}}"
 LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.ref.name="HAF Core"
 LABEL org.opencontainers.image.title="Hive Application Framework (HAF) Core Image"
 LABEL org.opencontainers.image.description="Runs both the PostgreSQL database server and the hived instance that feeds it blockchain data"
-LABEL io.hive.image.branch="$GIT_CURRENT_BRANCH"
+LABEL io.hive.image.branch="${GIT_CURRENT_BRANCH:-${AIDEV_COMMIT_BRANCH}}"
 LABEL io.hive.image.commit.log_message="$GIT_LAST_LOG_MESSAGE"
 LABEL io.hive.image.commit.author="$GIT_LAST_COMMITTER"
-LABEL io.hive.image.commit.date="$GIT_LAST_COMMIT_DATE"
-ENV HAF_COMMIT=${GIT_COMMIT_SHA}
+LABEL io.hive.image.commit.date="${GIT_LAST_COMMIT_DATE:-${AIDEV_COMMIT_DATE}}"
+ENV HAF_COMMIT=${GIT_COMMIT_SHA:-${AIDEV_COMMIT_SHA}}

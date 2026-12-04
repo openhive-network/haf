@@ -68,6 +68,9 @@ IF( HIVE_BUILD_SHARED_LIBS )
   FIND_LIBRARY( ZLIB_LIBRARY_RELEASE NAMES libz.so )
 ENDIF()
 
+# Before hive, whose libraries read their revisions through the same functions.
+INCLUDE( git_export_revision )
+
 ADD_SUBDIRECTORY( hive EXCLUDE_FROM_ALL )
 
 # Read whole HAF revision (using already imported Git tools from Hive project)
