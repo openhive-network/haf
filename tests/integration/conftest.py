@@ -291,7 +291,10 @@ def prepared_networks_and_database_4_4_4_4_4(database) -> Tuple[ttcn.NetworksBui
     }
     architecture = ttcn.NetworksArchitecture()
     architecture.load(config)
-    time_offsets = ttcn.prepare_time_offsets(architecture.nodes_number)
+    # test_tools starts a node with offset N at the block log's head time - N - 5 s, and hived exits
+    # at startup when its head block is more than 5 s ahead of its clock, so a positive offset would
+    # stop every node; negated, the nodes' clocks still differ by up to 2 s but none falls that far behind.
+    time_offsets = [-offset for offset in ttcn.prepare_time_offsets(architecture.nodes_number)]
 
     yield prepare_network_with_1_session(database, architecture, ttcn.create_block_log_directory_name('block_log_4_4_4_4_4'), time_offsets)
 
