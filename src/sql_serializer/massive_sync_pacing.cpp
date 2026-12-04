@@ -16,8 +16,37 @@ massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::applicati
   , _app( app )
   , _settings( pacing_settings )
 {
-  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind; a context holding a pause for ${s} s is ignored; the contexts not live are logged every ${i} s",
-    ( "s", _settings.max_pause.count() )( "i", SPREAD_LOG_INTERVAL.count() ) );
+  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind; a maximum lead of N blocks also allows N * ${d} operations; a context holding a pause for ${s} s is ignored; the contexts not live are logged every ${i} s",
+    ( "d", _settings.dense_operations_per_block )( "s", _settings.max_pause.count() )( "i", SPREAD_LOG_INTERVAL.count() ) );
+}
+
+void massive_sync_pacing::on_batch_dispatched( int64_t first_block, int64_t last_block, int64_t operations )
+{
+  _dumped_operations.on_batch( first_block, last_block, operations );
+}
+
+std::string massive_sync_pacing::context_lag::describe_lead() const
+{
+  std::ostringstream text;
+  text << lead() << " blocks and ";
+  if ( lead_operations )
+    text << *lead_operations << " operations";
+  else
+    text << "uncounted operations";
+  return text.str();
+}
+
+std::string massive_sync_pacing::context_lag::describe_max_lead() const
+{
+  std::ostringstream text;
+  text << max_lead.blocks << " blocks";
+  if ( max_lead.operations > 0 )
+  {
+    text << " or " << max_lead.operations << " operations";
+    if ( operations_lead_blocks )
+      text << " (effective " << std::max( max_lead.blocks, *operations_lead_blocks ) << " blocks)";
+  }
+  return text.str();
 }
 
 void massive_sync_pacing::on_batch_dumped( uint32_t block_num )
@@ -61,9 +90,9 @@ void massive_sync_pacing::wait_for_registered_contexts()
       _paused = true;
       _pause_start = now;
       _pause_cause = holding.front();
-      ilog( "Massive sync pacing pauses block dumping: context ${c} at block ${b} is ${l} blocks behind block ${a}, the last it may be given (HAF's head ${h}), more than its max lead ${m}; dumping resumes once it is within ${w}",
-        ( "c", _pause_cause.name )( "b", _pause_cause.current_block_num )( "l", _pause_cause.lead() )( "a", _pause_cause.available )
-        ( "h", _pause_cause.head )( "m", _pause_cause.max_lead )( "w", _pause_cause.low_watermark() ) );
+      ilog( "Massive sync pacing pauses block dumping: context ${c} at block ${b} is ${l} behind block ${a}, the last it may be given (HAF's head ${h}), more than its max lead ${m}; dumping resumes once it is within ${w}% of either",
+        ( "c", _pause_cause.name )( "b", _pause_cause.current_block_num )( "l", _pause_cause.describe_lead() )( "a", _pause_cause.available )
+        ( "h", _pause_cause.head )( "m", _pause_cause.describe_max_lead() )( "w", LOW_WATERMARK_PERCENT ) );
     }
     if ( spread_due )
       log_spread( lags, now );
@@ -87,13 +116,16 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
       _conn = std::make_unique< pqxx::connection >( _db_url );
     pqxx::nontransaction tx( *_conn );
     for ( const auto& row : tx.exec( "SELECT name, current_block_num, max_lead_blocks, head_block, available_block FROM hive.massive_sync_contexts()" ) )
-      lags.push_back( {
-          row[ "name" ].as< std::string >()
-        , row[ "current_block_num" ].as< int64_t >()
-        , row[ "max_lead_blocks" ].as< int64_t >( 0 )
-        , row[ "head_block" ].as< int64_t >()
-        , row[ "available_block" ].as< int64_t >()
-      } );
+    {
+      context_lag lag;
+      lag.name = row[ "name" ].as< std::string >();
+      lag.current_block_num = row[ "current_block_num" ].as< int64_t >();
+      lag.max_lead.blocks = row[ "max_lead_blocks" ].as< int64_t >( 0 );
+      lag.max_lead.operations = lag.max_lead.blocks * _settings.dense_operations_per_block;
+      lag.head = row[ "head_block" ].as< int64_t >();
+      lag.available = row[ "available_block" ].as< int64_t >();
+      lags.push_back( std::move( lag ) );
+    }
   }
   catch ( const pqxx::failure& e )
   {
@@ -103,6 +135,13 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
       wlog( "Massive sync pacing could not read the registered contexts: ${e}; block dumping goes on unpaced until they can be read", ( "e", e.what() ) );
     _reading_failed = true;
     return false;
+  }
+
+  for ( auto& lag : lags )
+  {
+    lag.lead_operations = _dumped_operations.operations_between( lag.current_block_num, lag.available );
+    if ( lag.max_lead.operations > 0 )
+      lag.operations_lead_blocks = _dumped_operations.blocks_holding( lag.available, lag.max_lead.operations );
   }
 
   if ( _reading_failed )
@@ -125,27 +164,28 @@ std::vector< massive_sync_pacing::context_lag > massive_sync_pacing::holding_con
 
     if ( _ignored.count( lag.name ) )
     {
-      if ( lag.lead() <= lag.low_watermark() )
+      if ( !lag.exceeds( LOW_WATERMARK_PERCENT ) )
       {
         _ignored.erase( lag.name );
-        ilog( "Massive sync pacing paces context ${c} again: at block ${b} it is within ${w} blocks of block ${a}, the last it may be given (HAF's head ${h})",
-          ( "c", lag.name )( "b", lag.current_block_num )( "w", lag.low_watermark() )( "a", lag.available )( "h", lag.head ) );
+        ilog( "Massive sync pacing paces context ${c} again: at block ${b} it is ${l} behind block ${a}, the last it may be given (HAF's head ${h}), within ${w}% of its max lead ${m}",
+          ( "c", lag.name )( "b", lag.current_block_num )( "l", lag.describe_lead() )( "a", lag.available )( "h", lag.head )
+          ( "w", LOW_WATERMARK_PERCENT )( "m", lag.describe_max_lead() ) );
       }
       continue;
     }
 
     // hysteresis: a context starts holding above its max lead and stops at its low watermark
     const auto was_holding = _holding_since.find( lag.name );
-    const bool holds = was_holding != _holding_since.end() ? lag.lead() > lag.low_watermark() : lag.lead() > lag.max_lead;
+    const bool holds = lag.exceeds( was_holding != _holding_since.end() ? LOW_WATERMARK_PERCENT : 100 );
     if ( !holds )
       continue;
 
     const fc::time_point since = was_holding != _holding_since.end() ? was_holding->second : now;
     if ( now - since >= fc::seconds( _settings.max_pause.count() ) )
     {
-      wlog( "Massive sync pacing ignores context ${c}: it has held block dumping for ${t} s at block ${b}, ${l} blocks behind block ${a}, the last it may be given (HAF's head ${h}, max lead ${m}); it is paced again once within ${w} blocks",
-        ( "c", lag.name )( "t", ( now - since ).to_seconds() )( "b", lag.current_block_num )( "l", lag.lead() )( "a", lag.available )
-        ( "h", lag.head )( "m", lag.max_lead )( "w", lag.low_watermark() ) );
+      wlog( "Massive sync pacing ignores context ${c}: it has held block dumping for ${t} s at block ${b}, ${l} behind block ${a}, the last it may be given (HAF's head ${h}, max lead ${m}); it is paced again once within ${w}% of either",
+        ( "c", lag.name )( "t", ( now - since ).to_seconds() )( "b", lag.current_block_num )( "l", lag.describe_lead() )( "a", lag.available )
+        ( "h", lag.head )( "m", lag.describe_max_lead() )( "w", LOW_WATERMARK_PERCENT ) );
       _ignored.insert( lag.name );
       continue;
     }
@@ -169,10 +209,10 @@ void massive_sync_pacing::log_pause_end( const std::vector< context_lag >& lags,
     if ( lag.name == cause.name )
       cause = lag;
 
-  ilog( "PROFILE: Massive sync pacing paused block dumping for ${t} s, ${how}: context ${c} was at block ${b0}, ${l0} blocks behind block ${a0}, the last it could be given (HAF's head ${h0}, max lead ${m}), and is at block ${b}, HAF's head ${h}",
+  ilog( "PROFILE: Massive sync pacing paused block dumping for ${t} s, ${how}: context ${c} was at block ${b0}, ${l0} behind block ${a0}, the last it could be given (HAF's head ${h0}, max lead ${m}), and is at block ${b}, ${l} behind, HAF's head ${h}",
     ( "t", ( fc::time_point::now() - _pause_start ).count() / 1'000'000.0 )( "how", how )
-    ( "c", _pause_cause.name )( "b0", _pause_cause.current_block_num )( "l0", _pause_cause.lead() )( "a0", _pause_cause.available )
-    ( "h0", _pause_cause.head )( "m", _pause_cause.max_lead )( "b", cause.current_block_num )( "h", cause.head ) );
+    ( "c", _pause_cause.name )( "b0", _pause_cause.current_block_num )( "l0", _pause_cause.describe_lead() )( "a0", _pause_cause.available )
+    ( "h0", _pause_cause.head )( "m", _pause_cause.describe_max_lead() )( "b", cause.current_block_num )( "l", cause.describe_lead() )( "h", cause.head ) );
   _paused = false;
 }
 
@@ -207,7 +247,7 @@ void massive_sync_pacing::log_spread( const std::vector< context_lag >& lags, fc
       contexts << ", ";
     contexts << lag->name << " at " << lag->current_block_num << " (lag " << lag->lag();
     if ( lag->paced() )
-      contexts << ", max lead " << lag->max_lead;
+      contexts << ", lead " << lag->describe_lead() << ", max lead " << lag->describe_max_lead();
     contexts << ")";
   }
   if ( waiting_begin != lags.end() )

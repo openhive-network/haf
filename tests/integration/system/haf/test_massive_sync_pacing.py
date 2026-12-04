@@ -42,6 +42,9 @@ UNSTARTED_CONTEXT = "unstarted_app"
 WAITING_CONTEXT = "waiting_app"
 # far past the replayed blocks, as an application registered with a start block HAF has not reached
 WAITING_START_BLOCK = 110_000_000
+# The generated blocks hold about one operation each, so at this density the operations MAX_LEAD allows span far
+# more blocks than are replayed: the chain is sparse throughout.
+SPARSE_CHAIN_DENSE_OPS_PER_BLOCK = 100
 
 
 # test-tools' NodeConfig has no member for the option, so it goes to hived on the command line. The class is built
@@ -50,21 +53,42 @@ _NodeArgumentsWithPacing = type(
     "_NodeArgumentsWithPacing",
     (tt.NodeArguments,),
     {
-        "__annotations__": {"psql_massive_sync_pacing": str | None},
+        "__annotations__": {
+            "psql_massive_sync_pacing": str | None,
+            "psql_massive_sync_pacing_dense_ops_per_block": str | None,
+        },
         "psql_massive_sync_pacing": None,
+        "psql_massive_sync_pacing_dense_ops_per_block": None,
     },
 )
 
 
-def hived_paces_massive_sync() -> bool:
-    """Whether the hived under test paces a massive sync for registered contexts (its psql-massive-sync-pacing option)."""
-    help_text = subprocess.run(
+def hived_help() -> str:
+    help_text: str = subprocess.run(
         [paths_to_executables.get_path_of("hived"), "--help"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    return "--psql-massive-sync-pacing" in help_text
+    return help_text
+
+
+def hived_paces_massive_sync() -> bool:
+    """Whether the hived under test paces a massive sync for registered contexts (its psql-massive-sync-pacing option)."""
+    return "--psql-massive-sync-pacing" in hived_help()
+
+
+def hived_paces_by_density() -> bool:
+    """Whether the hived under test makes the maximum lead density-aware (psql-massive-sync-pacing-dense-ops-per-block)."""
+    return "--psql-massive-sync-pacing-dense-ops-per-block" in hived_help()
+
+
+def block_lead_arguments() -> tt.NodeArguments | None:
+    """Arguments that bound the lead by the blocks alone, which the generated blocks, nearly empty, need to be paced at
+    all; none for a hived whose lead is in blocks only anyway."""
+    if not hived_paces_by_density():
+        return None
+    return _NodeArgumentsWithPacing(psql_massive_sync_pacing_dense_ops_per_block="0")
 
 
 def create_block_log() -> tuple[tt.InitNode, int]:
@@ -201,7 +225,7 @@ def test_massive_sync_waits_for_a_registered_context(haf_node: HafNode) -> None:
 
     # WHEN
     try:
-        replay(haf_node, init_node, stop_block)
+        replay(haf_node, init_node, stop_block, arguments=block_lead_arguments())
     finally:
         app.join()
     if errors:
@@ -255,7 +279,7 @@ def test_massive_sync_spread_counts_only_contexts_in_hafs_range(
 
     # WHEN
     try:
-        replay(haf_node, init_node, stop_block)
+        replay(haf_node, init_node, stop_block, arguments=block_lead_arguments())
     finally:
         app.join()
     if errors:
@@ -282,6 +306,65 @@ def test_massive_sync_spread_counts_only_contexts_in_hafs_range(
     assert any(f"blocks between {CONTEXT} at block" in line for line in spread_lines), (
         f"no spread line counts the syncing context {CONTEXT}"
     )
+
+
+def test_massive_sync_does_not_hold_a_context_in_a_sparse_chain(
+    haf_node: HafNode,
+) -> None:
+    """
+    Where the chain holds fewer operations per block than psql-massive-sync-pacing-dense-ops-per-block, a context may
+    trail by more blocks than its maximum lead, as many as hold the operations that lead allows: the slow application
+    that the block-only lead pauses for does not pause a replay of nearly empty blocks, and the spread line reports its
+    lead and maximum lead in blocks and operations.
+    """
+    if not hived_paces_by_density():
+        pytest.skip(
+            "the hived under test bounds the lead in blocks only (no --psql-massive-sync-pacing-dense-ops-per-block option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+    engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    register_mock_app(engine)
+
+    leads: list[int] = []
+    errors: list[Exception] = []
+    app = threading.Thread(
+        target=process_blocks_slowly, args=(engine, stop_block, leads, errors)
+    )
+    app.start()
+
+    # WHEN
+    try:
+        replay(
+            haf_node,
+            init_node,
+            stop_block,
+            arguments=_NodeArgumentsWithPacing(
+                psql_massive_sync_pacing_dense_ops_per_block=str(
+                    SPARSE_CHAIN_DENSE_OPS_PER_BLOCK
+                )
+            ),
+        )
+    finally:
+        app.join()
+    if errors:
+        raise errors[0]
+
+    # THEN
+    engine.dispose()
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    assert max(leads) > LEAD_BOUND, (
+        f"the committed head ran at most {max(leads)} blocks ahead of the registered context, as with a block-only lead"
+    )
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    assert PAUSE_LINE not in log, "the replay paused for the context in a sparse chain"
+    max_lead = f"max lead {MAX_LEAD} blocks or {MAX_LEAD * SPARSE_CHAIN_DENSE_OPS_PER_BLOCK} operations"
+    assert any(
+        SPREAD_LINE in line and f"{CONTEXT} at " in line and max_lead in line
+        for line in log.splitlines()
+    ), f"no spread line reports the context's {max_lead}"
 
 
 def test_massive_sync_pacing_off_ignores_registrations(haf_node: HafNode) -> None:
