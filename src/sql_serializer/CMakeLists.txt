@@ -13,8 +13,10 @@ FIND_LIBRARY(PQ_LIB pq REQUIRED)
 # and operation_stage.cpp use libpq directly for COPY FREEZE
 FIND_PATH(PQ_INCLUDE_DIR libpq-fe.h PATH_SUFFIXES postgresql REQUIRED)
 
+# A shared library of its own in hive's shared-library variant, so that a HAF-only change leaves hive's libraries as they are
 ADD_LIBRARY(
     sql_serializer_plugin
+    ${HIVE_LIBRARY_TYPE}
     sql_serializer.cpp
     data_processor.cpp
     end_massive_sync_processor.cpp
@@ -42,7 +44,16 @@ ADD_LIBRARY(
     ${HEADERS}
 )
 
-target_link_libraries( sql_serializer_plugin chain_plugin hive_chain hive_protocol transaction_controllers ${PQXX_LIB} ${PQ_LIB} )
+IF( HIVE_BUILD_SHARED_LIBS )
+    # The static libpqxx is not position independent, so no shared library can take it in: the executables loading the
+    # plugin (hived) do, and export its symbols to the plugin
+    target_link_libraries( sql_serializer_plugin
+        PUBLIC chain_plugin hive_chain hive_protocol transaction_controllers
+        INTERFACE $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:${PQXX_LIB}>
+        PUBLIC ${PQ_LIB} )
+ELSE()
+    target_link_libraries( sql_serializer_plugin chain_plugin hive_chain hive_protocol transaction_controllers ${PQXX_LIB} ${PQ_LIB} )
+ENDIF()
 
 target_include_directories(
     sql_serializer_plugin

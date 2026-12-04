@@ -53,6 +53,11 @@ variables:
   AUTO_SKIP_REPLAY: "false"   # Set to true when only non-SQL tests/docs changed
   AUTO_CACHE_COMMIT: ""       # Most recent cached HAF commit
 
+  # Set to "true" by hand (Run pipeline) to also build and publish the shared-library
+  # variant, <image>:<commit>-shared, and run the test suites against it (the *_shared
+  # jobs). No other job depends on them; without it a pipeline has none of them.
+  HAF_SHARED_VARIANT: "false"
+
   # Set to "true" to run poetry update and test with latest dependency versions
   TEST_WITH_LATEST_DEPENDENCIES: "false"
   STATIC_ANALYSIS_WITH_LATEST_DEPENDENCIES: "false"
@@ -2057,6 +2062,86 @@ op_body_filter_tests:
   tags:
     - public-runner-docker
     - $RUNNER_TRUST
+
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>| SHARED-LIBRARY VARIANT |>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+# Only in pipelines run with HAF_SHARED_VARIANT=true. The image builds and test suites
+# of the shared-library variant (HIVE_BUILD_SHARED_LIBS), published as <image>:<commit>-shared.
+
+.shared_variant:
+  rules:
+    - if: $HAF_SHARED_VARIANT == "true"
+
+.haf_image_build_shared:
+  extends: .haf_docker_image_builder_job
+  stage: build_and_test_phase_1
+  rules: !reference [.shared_variant, rules]
+  variables:
+    # Build jobs need all submodules, initialized by .init_submodules_full (see .haf_image_build)
+    GIT_SUBMODULE_STRATEGY: none
+    POSTGRES_VERSION: "18"
+  before_script:
+    - !reference [.haf_docker_image_builder_job, before_script]
+    - !reference [.init_submodules_full, before_script]
+  script:
+    # hive's CI scripts at the submodule's commit, linked from scripts/ci-helpers: the ones .prepare_haf_image
+    # fetches at HIVE_SCRIPTS_REF have no shared variant
+    - |
+      "$CI_PROJECT_DIR/scripts/ci-helpers/get_image4submodule.sh" "$CI_PROJECT_DIR" registry.gitlab.syncad.com/hive/haf HAF \
+        "$CI_IMG_BUILDER_USER" "$CI_IMG_BUILDER_PASSWORD" --network-type="$HIVE_NETWORK_TYPE" --build-shared-libs
+    - chmod -Rc a+rwx "$BINARY_CACHE_PATH"
+    - ls -la "$BINARY_CACHE_PATH" "$BINARY_CACHE_PATH/lib"
+  artifacts:
+    reports:
+      dotenv: docker_image_name.env
+    paths:
+      - $BINARY_CACHE_PATH/*
+      - ./docker_image_name.env
+  tags:
+    - bigjob
+    - $RUNNER_TRUST
+
+haf_image_build_shared:
+  extends: .haf_image_build_shared
+  variables:
+    BINARY_CACHE_PATH: "$CI_PROJECT_DIR/haf-shared-binaries"
+    HIVE_NETWORK_TYPE: mainnet
+
+haf_image_build_testnet_shared:
+  extends: .haf_image_build_shared
+  variables:
+    BINARY_CACHE_PATH: "$CI_PROJECT_DIR/haf-testnet-shared-binaries"
+    HIVE_NETWORK_TYPE: testnet
+
+hfm_functional_tests_shared:
+  extends: .hfm_functional_tests
+  rules: !reference [.shared_variant, rules]
+  needs:
+    - job: haf_image_build_shared
+      artifacts: true
+
+haf_system_tests_shared:
+  extends: haf_system_tests
+  rules: !reference [.shared_variant, rules]
+  needs:
+    - job: haf_image_build_testnet_shared
+      artifacts: true
+
+op_body_filter_tests_shared:
+  extends: op_body_filter_tests
+  rules: !reference [.shared_variant, rules]
+  needs:
+    - job: haf_image_build_testnet_shared
+      artifacts: true
+
+# The shared hived and its lib/, copied out of the image, replaying into the shared image's PostgreSQL and libhfm
+replay_with_haf_shared:
+  extends: replay_with_haf
+  rules: !reference [.shared_variant, rules]
+  needs:
+    - job: haf_image_build_shared
+      artifacts: true
+  variables:
+    HIVED_PATH: "$CI_PROJECT_DIR/haf-shared-binaries/hived"
 
 # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>| HAF LOCAL TOOLS WHEEL |>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 
