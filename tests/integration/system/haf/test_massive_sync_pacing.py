@@ -37,6 +37,11 @@ REPLAY_TIMEOUT_SECONDS = 300
 CONTEXT = "mock_app"
 PAUSE_LINE = f"Massive sync pacing pauses block dumping: context {CONTEXT}"
 PAUSE_END_LINE = "PROFILE: Massive sync pacing paused block dumping for"
+SPREAD_LINE = "PROFILE: Massive sync context spread: "
+UNSTARTED_CONTEXT = "unstarted_app"
+WAITING_CONTEXT = "waiting_app"
+# far past the replayed blocks, as an application registered with a start block HAF has not reached
+WAITING_START_BLOCK = 110_000_000
 
 
 # test-tools' NodeConfig has no member for the option, so it goes to hived on the command line. The class is built
@@ -100,22 +105,24 @@ def replay(
     )
 
 
+def create_detached_context(conn: sqlalchemy.Connection, context: str) -> None:
+    conn.execute(text(f"CREATE SCHEMA {context}"))
+    conn.execute(text(f"SELECT hive.app_create_context( '{context}', '{context}' )"))
+    # An application runs its massive sync with its context detached. hive.app_context_detach needs the
+    # unreachable event that hived inserts only when it initializes the database, so the context is flagged
+    # detached directly, and that initialization gives it the unreachable events_id.
+    conn.execute(
+        text(
+            "UPDATE hafd.contexts_attachment SET is_attached = FALSE"
+            " WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = :context )"
+        ),
+        {"context": context},
+    )
+
+
 def register_mock_app(engine: sqlalchemy.Engine) -> None:
     with engine.connect() as conn:
-        conn.execute(text(f"CREATE SCHEMA {CONTEXT}"))
-        conn.execute(
-            text(f"SELECT hive.app_create_context( '{CONTEXT}', '{CONTEXT}' )")
-        )
-        # An application runs its massive sync with its context detached. hive.app_context_detach needs the
-        # unreachable event that hived inserts only when it initializes the database, so the context is flagged
-        # detached directly, and that initialization gives it the unreachable events_id.
-        conn.execute(
-            text(
-                "UPDATE hafd.contexts_attachment SET is_attached = FALSE"
-                " WHERE context_id = ( SELECT id FROM hafd.contexts WHERE name = :context )"
-            ),
-            {"context": CONTEXT},
-        )
+        create_detached_context(conn, CONTEXT)
         conn.execute(
             text(f"SELECT hive.app_set_massive_sync_pacing( '{CONTEXT}', {MAX_LEAD} )")
         )
@@ -209,6 +216,72 @@ def test_massive_sync_waits_for_a_registered_context(haf_node: HafNode) -> None:
     log = (haf_node.directory / "stderr.log").read_text(errors="replace")
     assert PAUSE_LINE in log, "the replay never paused for the registered context"
     assert PAUSE_END_LINE in log, "a pause never ended"
+
+
+def test_massive_sync_spread_counts_only_contexts_in_hafs_range(
+    haf_node: HafNode,
+) -> None:
+    """
+    The spread line takes its slowest and fastest among the contexts from block 1 to HAF's head: a context still at
+    block 0 is listed with its lag but not counted, and one past the head is listed as waiting for its start block,
+    with no lag.
+    """
+    if not hived_paces_massive_sync():
+        pytest.skip(
+            "the hived under test predates massive sync pacing (no --psql-massive-sync-pacing option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+    engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    register_mock_app(engine)
+    with engine.connect() as conn:
+        create_detached_context(conn, UNSTARTED_CONTEXT)
+        create_detached_context(conn, WAITING_CONTEXT)
+        conn.execute(
+            text(
+                "UPDATE hafd.contexts SET current_block_num = :block WHERE name = :context"
+            ),
+            {"block": WAITING_START_BLOCK - 1, "context": WAITING_CONTEXT},
+        )
+
+    leads: list[int] = []
+    errors: list[Exception] = []
+    app = threading.Thread(
+        target=process_blocks_slowly, args=(engine, stop_block, leads, errors)
+    )
+    app.start()
+
+    # WHEN
+    try:
+        replay(haf_node, init_node, stop_block)
+    finally:
+        app.join()
+    if errors:
+        raise errors[0]
+
+    # THEN
+    engine.dispose()
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    spread_lines = [line for line in log.splitlines() if SPREAD_LINE in line]
+    assert spread_lines, "the replay logged no context spread"
+    for line in spread_lines:
+        headline, _, listed = line.partition(" contexts not live: ")
+        assert UNSTARTED_CONTEXT not in headline and WAITING_CONTEXT not in headline, (
+            f"the spread counts a context outside HAF's range: {line}"
+        )
+        # the mock application's context is at block 0 too until it processes its first blocks
+        assert " at block 0 not counted)" in headline, line
+        assert f"{UNSTARTED_CONTEXT} at 0 (lag " in listed, line
+        assert (
+            f"1 waiting for their start block: {WAITING_CONTEXT} (starts at {WAITING_START_BLOCK})"
+            in listed
+        ), line
+        assert "(lag -" not in listed, line
+    assert any(f"blocks between {CONTEXT} at block" in line for line in spread_lines), (
+        f"no spread line counts the syncing context {CONTEXT}"
+    )
 
 
 def test_massive_sync_pacing_off_ignores_registrations(haf_node: HafNode) -> None:

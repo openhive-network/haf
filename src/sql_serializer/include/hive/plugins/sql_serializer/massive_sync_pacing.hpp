@@ -38,8 +38,9 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * a reading that fails is logged and does not pause.
  *
  * From the same readings, every context not live, registered or not, is logged in a PROFILE line with its lag
- * behind the committed head and the spread between the slowest and the fastest of them: at most once per
- * SPREAD_LOG_INTERVAL, and at every pause start and end.
+ * behind the committed head and the spread between the slowest and the fastest of those from block 1 to that head:
+ * those at block 0 have processed no block yet, and those past the head wait for their start block, so they are listed
+ * apart. At most once per SPREAD_LOG_INTERVAL, and at every pause start and end.
  */
 class massive_sync_pacing
 {

@@ -4,6 +4,7 @@
 
 #include <fc/log/logger.hpp>
 
+#include <algorithm>
 #include <iterator>
 #include <sstream>
 #include <thread>
@@ -179,23 +180,50 @@ void massive_sync_pacing::log_spread( const std::vector< context_lag >& lags, fc
   if ( lags.empty() )
     return;
 
-  // the contexts are read the furthest behind first
-  const context_lag& slowest = lags.front();
-  const context_lag& fastest = lags.back();
-  std::ostringstream contexts;
-  for ( const auto& lag : lags )
+  // the contexts are read the furthest behind first, so those at block 0 lead and those past HAF's head, which
+  // wait for their start block, trail; the spread is taken between the two
+  const int64_t head = lags.front().head;
+  const auto syncing_begin = std::partition_point( lags.begin(), lags.end(), []( const context_lag& lag ) { return lag.current_block_num <= 0; } );
+  const auto waiting_begin = std::partition_point( syncing_begin, lags.end(), [head]( const context_lag& lag ) { return lag.current_block_num <= head; } );
+
+  std::ostringstream spread;
+  if ( syncing_begin == waiting_begin )
+    spread << "no context between block 1 and HAF's head " << head;
+  else
   {
-    if ( &lag != &lags.front() )
+    const context_lag& slowest = *syncing_begin;
+    const context_lag& fastest = *std::prev( waiting_begin );
+    spread << fastest.current_block_num - slowest.current_block_num << " blocks between " << slowest.name << " at block " << slowest.current_block_num
+      << " and " << fastest.name << " at block " << fastest.current_block_num << ", HAF's head " << head
+      << ", among the " << std::distance( syncing_begin, waiting_begin ) << " contexts from block 1 to the head";
+  }
+  spread << " (" << std::distance( lags.begin(), syncing_begin ) << " at block 0 not counted)";
+
+  std::ostringstream contexts;
+  for ( auto lag = lags.begin(); lag != waiting_begin; ++lag )
+  {
+    if ( lag != lags.begin() )
       contexts << ", ";
-    contexts << lag.name << " at " << lag.current_block_num << " (lag " << lag.lead();
-    if ( lag.paced() )
-      contexts << ", max lead " << lag.max_lead;
+    contexts << lag->name << " at " << lag->current_block_num << " (lag " << lag->lead();
+    if ( lag->paced() )
+      contexts << ", max lead " << lag->max_lead;
     contexts << ")";
   }
+  if ( waiting_begin != lags.end() )
+  {
+    if ( waiting_begin != lags.begin() )
+      contexts << "; ";
+    contexts << std::distance( waiting_begin, lags.end() ) << " waiting for their start block: ";
+    for ( auto lag = waiting_begin; lag != lags.end(); ++lag )
+    {
+      if ( lag != waiting_begin )
+        contexts << ", ";
+      contexts << lag->name << " (starts at " << lag->current_block_num + 1 << ")";
+    }
+  }
 
-  ilog( "PROFILE: Massive sync context spread: ${s} blocks between ${slow} at block ${b0} and ${fast} at block ${b1}, HAF's head ${h}; ${n} contexts not live: ${c}",
-    ( "s", fastest.current_block_num - slowest.current_block_num )( "slow", slowest.name )( "b0", slowest.current_block_num )
-    ( "fast", fastest.name )( "b1", fastest.current_block_num )( "h", slowest.head )( "n", lags.size() )( "c", contexts.str() ) );
+  ilog( "PROFILE: Massive sync context spread: ${s}; ${n} contexts not live: ${c}",
+    ( "s", spread.str() )( "n", lags.size() )( "c", contexts.str() ) );
   _spread_logged_at = now;
 }
 
