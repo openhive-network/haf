@@ -424,7 +424,14 @@ of any version carries them; clones made before stay as they are:
   tavern-mock gate step can load CI's mock blocks (91000001 and up) into its
   clone, as its `tests/mocks/install_mock_data.sh` does in CI (hafbe#208). Being
   applied in `haf_template` only, they reach the run clones, never
-  `haf_block_log`.
+  `haf_block_log`;
+- `app-grants/btracker.sql`: `INSERT` on `hafd.custom_json_types`, `hafd.accounts`
+  and `hafd.applied_hardforks`, and `USAGE` on the identity sequence of
+  `hafd.custom_json_types.id`, to `haf_shared_consumer`, so balance_tracker's
+  tavern-mock gate step can load CI's mock data into its clone, as its
+  `tests/mocks/install_mock_data.sh` does in CI (balance_tracker#168), together
+  with the writes `app-grants/hafbe.sql` grants. Likewise applied in
+  `haf_template` only, never `haf_block_log`.
 
 To install an app in its clone, the consumer (the clone's owner) first
 grants the app's roles the database:
