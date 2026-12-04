@@ -474,7 +474,17 @@ sorts can leave a few ranges' sort files on disk at once, which stays well under
 The number of helpers per table comes from `hive.index_restore_helpers(table, cores)`, where cores is
 the number of hardware threads `hived` sees. By default `hafd.account_operations`, whose restore is the
 longest, gets one helper for every 4 threads beyond the first 4, at most 15 (7 on 32 threads, 3 on 16, 1
-on 8), because each connection stages a range on one core. The other tables get none, because their index builds already run alongside each other. The setting
+on 8), because each connection stages a range on one core. `hafd.operations`, whose builds would outlast the
+reorder one at a time, gets one for every 8 threads beyond the first 8, at most 3, and at most
+`max_parallel_workers / max_parallel_maintenance_workers - 2`, so that its builds leave one build's parallel
+workers to the other tables (2 on 32 threads with 16 workers, 4 per build). The other tables get none, because
+their index builds already run alongside each other. A table's plain indexes are built in
+`hive.index_restore_order(table, command)`, longest first by estimate: those that read the operation body,
+then those of every row, then the partial ones. Within each, the indexes of one predicate are built one after
+another, so that the sessions build them at once and their scans of the table are shared
+(`synchronize_seqscans`). The restore logs the order it chose (`Index build order of ...`), and every session,
+the restore's and each helper's, logs the start and the end of each build it runs, tagged with the session
+(`Index restore of hafd.operations (helper 2): ...`). The setting
 `hive.index_restore_helpers`, e.g. `ALTER DATABASE haf_block_log SET hive.index_restore_helpers = '2';`,
 sets the number for every table, and `'0'` turns helpers off. Each index build can also use PostgreSQL's
 parallel maintenance workers (`max_parallel_maintenance_workers`), set for the database or role in the
@@ -483,8 +493,10 @@ same way.
 The reorder of `hafd.account_operations` and the build of `hive_account_operations_uq1` after it are the
 longest chain of the restore, and index builds of other tables beside it slow it down. While it runs
 (`hive.is_account_operations_reorder_running()`), each other table builds at most
-`hive.index_builds_beside_account_operations_reorder` indexes at once, 1 by default, across its restore and
-its helpers; `'0'` holds them back until `hive_account_operations_uq1` is built. The helpers read it too,
+`hive.index_builds_beside_account_operations_reorder` indexes at once, across its restore and its helpers: by
+default 3 for `hafd.operations`, whose builds one at a time took longer than the reorder and so bounded the
+restore, and 1 for the other tables. Set, it applies to every table; `'0'` holds the builds back until
+`hive_account_operations_uq1` is built. The helpers read it too,
 so set it for the database or role, e.g.
 `ALTER DATABASE haf_block_log SET hive.index_builds_beside_account_operations_reorder = '2';`. `hived`
 starts the other tables' restores once the restore of `hafd.account_operations` has taken its lock.

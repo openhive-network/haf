@@ -109,7 +109,7 @@ BEGIN
         EXCEPT
         ( SELECT index_constraint_name FROM hafd.indexes_constraints
           WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint
-          ORDER BY hive.index_restore_order( command ), index_constraint_name LIMIT 3 )
+          ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name LIMIT 3 )
     ), 'The sessions did not build the indexes estimated longest first';
     ASSERT ( SELECT count(*) FROM public.claimed
              WHERE index_constraint_name IN ( 'test_operations_body_author', 'test_operations_body_author_permlink' ) ) = 2,

@@ -103,7 +103,7 @@ BEGIN
     -- each index committed in a transaction of its own, so their xmin follow the order they were built in
     ASSERT ( SELECT array_agg( index_constraint_name ORDER BY xmin::TEXT::BIGINT ) FROM hafd.indexes_constraints
              WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint )
-         = ( SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( command ), index_constraint_name ) FROM hafd.indexes_constraints
+         = ( SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name ) FROM hafd.indexes_constraints
              WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint ),
         'The restore did not build the indexes one at a time, estimated longest first';
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints ic

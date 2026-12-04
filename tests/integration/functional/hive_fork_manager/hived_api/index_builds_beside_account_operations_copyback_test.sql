@@ -1,6 +1,6 @@
 -- Once every range of the reorder of hafd.account_operations is sorted and until its copy-back commits
 -- (hive.is_account_operations_copyback_running), another table builds no index beyond those
--- hive.index_builds_beside_account_operations_reorder allows by default: its partial indexes wait for the
+-- hive.index_builds_beside_account_operations_reorder allows, here one: its partial indexes wait for the
 -- copy-back too. With hive.index_builds_beside_account_operations_copyback set, it also builds as many
 -- partial indexes at once beside them (hive.claim_partial_index_build_slot), none with '0', and
 -- hive.restore_next_index on such a slot builds only a partial index, never a full one.
@@ -61,6 +61,9 @@ BEGIN
     PERFORM dblink_connect( 'builder1', __connection );
     PERFORM dblink_connect( 'builder2', __connection );
     PERFORM dblink_connect( 'builder3', __connection );
+    PERFORM dblink_exec( 'builder1', 'SET hive.index_builds_beside_account_operations_reorder = ''1''' );
+    PERFORM dblink_exec( 'builder2', 'SET hive.index_builds_beside_account_operations_reorder = ''1''' );
+    PERFORM dblink_exec( 'builder3', 'SET hive.index_builds_beside_account_operations_reorder = ''1''' );
     -- as hived's restore of hafd.account_operations holds it
     PERFORM * FROM dblink( 'restorer', 'SELECT pg_advisory_lock( hive.index_restore_lock_key( ''hafd.account_operations'' ) )' ) AS t( r TEXT );
     UPDATE public.slots SET copyback_before_staging = hive.is_account_operations_copyback_running();
@@ -160,7 +163,7 @@ BEGIN
     ASSERT NOT __slots.partial_build_while_sorting, 'A partial build was let beside the reorder while ranges are unsorted';
     ASSERT __slots.copyback_once_sorted, 'The copy-back does not run once every range is sorted';
     ASSERT NOT __slots.default_partial_build, 'A partial build of hafd.operations was let beside the copy-back by default';
-    ASSERT NOT __slots.default_next_index, 'hive.restore_next_index built an index beside the copy-back by default, past the cap of one';
+    ASSERT NOT __slots.default_next_index, 'hive.restore_next_index built an index beside the copy-back, past the cap of one';
     ASSERT __slots.first_partial_build, 'The first of two partial builds of hafd.operations set beside the copy-back was held back';
     ASSERT __slots.second_partial_build, 'The second of two partial builds of hafd.operations set beside the copy-back was held back';
     ASSERT NOT __slots.third_partial_build, 'A third partial build of hafd.operations was let beside the copy-back with two set';
