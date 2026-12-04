@@ -228,9 +228,10 @@ aidev test run --slot full --suite haf_system -- --rerun haf-system::test_replay
 ```
 
 **The image** (`runtime/Dockerfile.system`, `registry.gitlab.syncad.com/hive/haf/aidev-system-tests`):
-`hive/haf/testnet:af18c3a1`, the testnet image of aidev/integration af18c3a1 (not on
-develop yet; the mainnet base is the same commit's) — its hived has #433's clean-exit
-fix, #468's lite-mode fix, #482's hafd.contexts compactor and #550's
+`hive/haf/testnet:7683c547`, the testnet image of #567's 7683c547 (aidev/integration
+b89b0e74; the mainnet base is the same commit's) — its hived is hive 1.28.10, whose
+network_node_api `get_info` connection counts the locked hiveio-api requires, and keeps
+af18c3a1's #433 clean-exit fix, #468 lite-mode fix, #482 hafd.contexts compactor and #550
 `--psql-massive-sync-vacuum` with #552's lock-bounded ALTERs — pinned by digest, plus a venv holding
 `tests/integration/haf-local-tools`' locked dependencies (`poetry install --no-root`).
 AIDEV runs a suite container with no network, so nothing is installed at run time,
@@ -318,7 +319,7 @@ docker build --build-arg BASE_IMAGE="$(grep -o 'registry[^"]*aidev-tests@sha256:
 
 ### The pinned base (`environment.image`)
 
-The HAF image `hive/haf:af18c3a1` (aidev/integration af18c3a1) with its entrypoint cleared,
+The HAF image `hive/haf:7683c547` (#567's 7683c547, aidev/integration b89b0e74) with its entrypoint cleared,
 pinned by digest: what case 3 runs, the base case 2 builds on, and what the by-hand
 run above uses. Its hived, PostgreSQL and extension layout reach every slot, so
 re-pin it when those should follow `develop` (and when the base's Ubuntu or

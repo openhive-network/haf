@@ -28,7 +28,7 @@ environment:
   kind: "container"
   # The HAF image itself with its entrypoint cleared: built by
   # .aidev/runtime/build.sh from .aidev/runtime/Dockerfile (its only input).
-  image: "registry.gitlab.syncad.com/hive/haf/aidev-tests@sha256:cca9cf2e489e4fee12e9d7578c04b54eafd44231815cab125ed297256cace725"
+  image: "registry.gitlab.syncad.com/hive/haf/aidev-tests@sha256:979e62812827ca85adacf294341a5b2fa8a950922ba02197b9d88baefa15009c"
   inputs: [".aidev/runtime/Dockerfile"]
   # Run each tree in the CI image built from its own native sources. A tree whose
   # newest source commit has no CI image (CI runs no pipeline for ai/, session/ or
@@ -111,10 +111,10 @@ verification:
       - name: haf_system
         adapter: command
         args: [".aidev/run-haf-system.sh"]
-        # The testnet HAF image of aidev/integration af18c3a1 (its hived has #433's and #468's fixes,
-        # #482's contexts compactor and #550/#552's massive sync vacuum) with the haf-local-tools
-        # venv: .aidev/runtime/build.sh --system --push.
-        image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:0826ae99913ddf9735f8d8803d0f0380ab9e8f55d2507a4d50922ef410dbae8c"
+        # The testnet HAF image of #567's 7683c547 (hived 1.28.10, which the locked hiveio-api
+        # requires; it keeps af18c3a1's #433/#468 fixes, #482's contexts compactor and #550/#552's
+        # massive sync vacuum) with the haf-local-tools venv: .aidev/runtime/build.sh --system --push.
+        image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:6d0dc6b892f904c704874f2b33ef9794d21b38d6b069b770036abe155199e1bb"
         select: [".aidev/haf-system-select.sh"]
         # Its container has no network and no docker, so the host copies the
         # candidate's testnet libhfm out of the tree's source image into
