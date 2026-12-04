@@ -114,7 +114,7 @@ verification:
         # The testnet HAF image of #567's 7683c547 (hived 1.28.10, which the locked hiveio-api
         # requires; it keeps af18c3a1's #433/#468 fixes, #482's contexts compactor and #550/#552's
         # massive sync vacuum) with the haf-local-tools venv: .aidev/runtime/build.sh --system --push.
-        image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:6d0dc6b892f904c704874f2b33ef9794d21b38d6b069b770036abe155199e1bb"
+        image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:dcf041cc6f87f75dbc213ce94964f85430ac4c115a9a748904859112aebacaff"
         select: [".aidev/haf-system-select.sh"]
         # Its container has no network and no docker, so the host copies the
         # candidate's testnet libhfm out of the tree's source image into
