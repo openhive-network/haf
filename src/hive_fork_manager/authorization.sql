@@ -73,6 +73,7 @@ GRANT ALL ON hafd.state_providers_registered TO hive_applications_group;
 GRANT ALL ON hafd.vacuum_requests TO hive_applications_group;
 GRANT ALL ON hafd.applications TO hive_applications_group;
 GRANT ALL ON hafd.application_dependencies TO hive_applications_group;
+GRANT INSERT ON hafd.operation_stage_attaches TO hive_applications_group;
 -- row-level security does not apply to TRUNCATE, and no App API call needs an
 -- application role to truncate, reference or add a trigger on a control table
 REVOKE TRUNCATE, REFERENCES, TRIGGER
@@ -304,6 +305,9 @@ GRANT EXECUTE ON FUNCTION
     , hive.operation_stage_create_chunk( _first_block INTEGER )
     , hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
     , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN, _ignored TEXT[], _margin_blocks INTEGER )
+    , hive.operation_stage_hold_key()
+    , hive.operation_stage_hold( _current_block_num INTEGER )
+    , hive.operation_stage_take_coverage()
     , hive.are_indexes_restored()
     , hive.are_fk_dropped()
     , hive.check_owner( _context hafd.context_name, _context_owner TEXT )
@@ -389,6 +393,7 @@ REVOKE EXECUTE ON FUNCTION
     , hive.operation_stage_create_chunk( _first_block INTEGER )
     , hive.operation_stage_register_chunk( _first_block INTEGER, _row_count BIGINT )
     , hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN, _ignored TEXT[], _margin_blocks INTEGER )
+    , hive.operation_stage_take_coverage()
 FROM hive_applications_group;
 
 REVOKE EXECUTE ON PROCEDURE

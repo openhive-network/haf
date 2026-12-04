@@ -851,10 +851,12 @@ $BODY$;
 
 -- The contexts a massive sync leaves behind: those not in their live stage, attached or not (an application
 -- detaches its context for its own massive sync), with the maximum lead each registered with
--- hive.app_set_massive_sync_pacing (NULL when not registered) and the head committed by hive.end_massive_sync,
--- the furthest behind first.
+-- hive.app_set_massive_sync_pacing (NULL when not registered), the head committed by hive.end_massive_sync and the
+-- last block the context may be given now: the head, or below it for a consumer the operation stage holds back
+-- (hive.operation_stage_hold). A consumer past its hold, which reads beyond it on its own, gets the head. The furthest
+-- behind first.
 CREATE OR REPLACE FUNCTION hive.massive_sync_contexts()
-    RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER )
+    RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER, available_block INTEGER )
     LANGUAGE plpgsql
     STABLE
 AS
@@ -862,8 +864,12 @@ $BODY$
 BEGIN
     RETURN QUERY
     SELECT ctx.name::TEXT, ctx.current_block_num, NULLIF( ctx.massive_sync_max_lead, 0 ), hs.head_block
+        , CASE WHEN h.hold >= ctx.current_block_num THEN h.hold ELSE hs.head_block END
     FROM hafd.contexts ctx
     CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN ctx.operation_stage_consumer THEN LEAST( hs.head_block, hive.operation_stage_hold( ctx.current_block_num ) ) END AS hold
+    ) h
     WHERE (ctx.loop).current_stage IS NULL OR (ctx.loop).current_stage != hafd.live_stage()
     ORDER BY ctx.current_block_num, ctx.name;
 END;

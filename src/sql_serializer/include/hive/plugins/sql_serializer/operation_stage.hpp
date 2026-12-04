@@ -1,8 +1,11 @@
 #pragma once
 
+#include <fc/time.hpp>
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,10 +31,20 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * copy-back of hafd.account_operations is, so its rows are frozen from the start. A DROP waits at most DROP_LOCK_TIMEOUT
  * for the chunk's readers; a chunk it cannot lock is dropped by a later step.
  *
+ * A chunk can be loaded only once HAF has dumped all its blocks, so a consumer that keeps up with HAF would always reach a
+ * chunk before it is staged. While there are consumers, HAF is not live and its consistent block moved within
+ * HOLD_STALL_TIMEOUT, the stager holds hive.operation_stage_hold_key() on its control connection, and the consumers are
+ * given blocks only up to the last staged chunk boundary below HAF's head (hive.operation_stage_hold), at most 19,999
+ * blocks behind it; massive sync pacing measures their lead from there. A stopped or failed stager drops the lock with
+ * its connection, so it never holds the consumers back.
+ *
+ * Every COVERAGE_LOG_INTERVAL it logs, per consumer, how many of its attaches since the last line the stage covered and
+ * how many fell back to hafd.operations, and the same since hived started (hive.operation_stage_take_coverage).
+ *
  * A step runs every STEP_INTERVAL on a thread and connections of its own, so the writers, in massive sync or live,
- * never wait for it. Without consumers, once every chunk is dropped, a step only reads the consumers and logs nothing.
- * A failed step is logged and its connections dropped; the next step retries, and an application finds no chunk
- * meanwhile.
+ * never wait for it. Without consumers, once every chunk is dropped, a step only reads the consumers and logs nothing
+ * but the coverage of the attaches left. A failed step is logged and its connections dropped; the next step retries,
+ * and an application finds no chunk meanwhile.
  */
 class operation_stage
 {
@@ -53,6 +66,10 @@ public:
   static constexpr int32_t RETAIN_MARGIN_BLOCKS = 30'000;
   static constexpr std::chrono::milliseconds DROP_LOCK_TIMEOUT{ 1'000 };
   static constexpr std::chrono::seconds STEP_INTERVAL{ 2 };
+  // HAF's consistent block not moving for this long (a replay stopped at its last block, a long pacing pause) ends the
+  // hold, so the consumers can reach it
+  static constexpr std::chrono::seconds HOLD_STALL_TIMEOUT{ 30 };
+  static constexpr std::chrono::seconds COVERAGE_LOG_INTERVAL{ 60 };
 
   /// Starts the stager's thread.
   operation_stage( std::string db_url, settings stage_settings );
@@ -82,6 +99,9 @@ private:
   void connect_if_needed( bool for_loading );
   void drop_connections();
   void read_cap();
+  /// Takes or releases hive.operation_stage_hold_key() as the consumers and HAF's sync call for.
+  void update_hold( bool has_consumers );
+  void log_coverage();
   /// Whether it dropped every chunk it tried to.
   bool release();
   void load_chunk( int32_t first_block );
@@ -109,6 +129,13 @@ private:
   std::vector< std::string > _ignored;
   // no consumers were read, and no chunk was left, at the last step: until a consumer appears, a step drops nothing
   bool _released = false;
+  // _conn holds hive.operation_stage_hold_key()
+  bool _holding = false;
+  int64_t _head = -1;
+  fc::time_point _head_moved_at;
+  fc::time_point _coverage_logged_at;
+  // per consumer, the attaches the stage covered and those that fell back, since hived started
+  std::map< std::string, std::pair< int64_t, int64_t > > _coverage;
 
   std::thread _thread;
 };

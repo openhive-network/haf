@@ -29,6 +29,7 @@ FOR _row in
     '(contexts_attachment,c99e00c4-bc99-eb5d-1071-310575d2655a,0007a55e-0b74-b8b1-fb0d-a2e2b82a05bd,3e2b74cd-8a9a-2768-c01b-c8a307e8267d,90df8e77-2984-5c96-2a9f-908b8e7604dc)',
     '(contexts,24389d70-caf3-58a5-fd1f-3d0fa08199eb,d1d48929-a340-f1f0-3a5d-39ac5a86276e,4a82cf7a-fd28-61ec-f852-e591c0690ad0,8672562f-b341-b429-c70d-0d9a00dd18d7)',
     '(operation_stage_chunks,d89368c9-4b97-20b5-f941-b35c1060507d,03c6f52e-1247-654d-0477-eb9bddfd6293,68a5f8da-3f1a-f06e-22dc-d32e4f3d0a73,358c0477-532f-9f09-3075-d6d9450bfc67)',
+    '(operation_stage_attaches,23310ac2-848e-0396-f913-9f4e8e4c5aab,efedd314-6cee-6e0a-888d-b55ff22de816,ba2b45bd-c11e-2a4a-6e86-aab2ac693cbb,ba2b45bd-c11e-2a4a-6e86-aab2ac693cbb)',
     '(contexts_log,80122d29-15e5-b9a7-30e2-1cf4987bd9c9,aa673368-dc31-cf26-d7ec-fa46acd87a32,10c38e8d-5c8f-f588-0f62-9dab0e663ba6,e3d046e4-144c-4cda-176c-0f7f1a690d08)',
     '(applications,27a58577-32d5-79c2-a35c-80c773d6e471,57c787ac-f015-d90f-6431-3066da8d368d,f5e40caa-8e01-21d8-5b1e-749548dee232,d1b9db3a-ff61-0e90-d6e8-8910a55095c5)',
     '(application_dependencies,d8bad81b-a68b-5bb3-9bbc-d3e138e870e4,ce8a9c71-50d5-6532-2917-331d06c3d631,b857c711-c96b-acde-c036-9fc824c9183f,7ee77aee-b40e-7d0c-f067-6e5d9a5af6f4)',

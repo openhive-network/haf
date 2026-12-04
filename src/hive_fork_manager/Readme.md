@@ -978,8 +978,10 @@ is the last massively synced block - head or irreversible blocks.
 
 #### hive.massive_sync_contexts()
 The contexts a massive sync leaves behind: those not in their `live` stage, attached or detached (an application runs its massive sync detached), the furthest behind first, each with its
-`current_block_num`, the `max_lead_blocks` registered with `hive.app_set_massive_sync_pacing` (NULL when not registered) and the
-`head_block` committed by `hive.end_massive_sync`. `hived` paces and logs the spread of a massive sync from it.
+`current_block_num`, the `max_lead_blocks` registered with `hive.app_set_massive_sync_pacing` (NULL when not registered), the
+`head_block` committed by `hive.end_massive_sync` and the `available_block` the context may be given now: the head, or for a consumer
+the operation stage holds back, at or below its hold, `hive.operation_stage_hold( current_block_num )`. `hived` paces a massive
+sync from it, measuring each lead from `available_block`, and logs its spread, measuring each lag from the head.
 
 #### hive.massive_sync_pacing_contexts()
 The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): those of `hive.massive_sync_contexts()` that registered a maximum lead,
@@ -995,6 +997,16 @@ and ignored by turns. `hive.operation_stage_next_chunk` and `hive.operation_stag
 query of its rows, which `hived` streams by `COPY ... FREEZE` before `hive.operation_stage_register_chunk` and the commit;
 `hive.operation_stage_release` drops the chunks no retained consumer needs, each with a lock timeout. Applications cannot call
 the last four.
+
+#### hive.operation_stage_hold_key(), hive.operation_stage_hold( _current_block_num ), hive.operation_stage_take_coverage()
+While HAF dumps a massive sync, `hived`'s stager holds the session-level advisory lock `hive.operation_stage_hold_key()`, and
+`hive.operation_stage_hold( _current_block_num )` is the last block a consumer at `_current_block_num` may be given: with `B` the
+last block of the last whole chunk at or below HAF's consistent block, `B` once that chunk is staged or the consumer is at or past
+`B`, and `B - 10000` until then. It is NULL, and holds no one, while no
+session holds the lock (the stage off, `hived` stopped, or HAF's head idle) or HAF is live. `hive.app_next_iteration` and
+`hive.app_next_block` give a consumer no block past it (`hive.app_block_limit`). `hive.operation_stage_take_coverage()` counts
+and deletes the attaches `hive.app_attach_staged_operations` recorded, per context, as `covered` and `fallback`; applications
+cannot call it.
 
 #### hive.disable_indexes_of_irreversible( _policy )
 There are some indexes created by the extension on irreversible block data. Those indexes may slow down massive dumps of blocks data by hived. This function drops and saves description of indexes and FK constraints created on irreversible blocks table. Hived will use this function before starting massive sync of blocks.
@@ -1140,7 +1152,11 @@ virtual ones and those `hive.get_balance_impacting_operations()` reads. Their ro
 Use the view in the calling transaction only: the call locks the chunks against their drop until it ends, and a chunk dropped
 after that drops the view. The call makes the context a consumer of the stage (`hafd.contexts.operation_stage_consumer`): until the
 context is in its `live` stage, attached or detached, `hived` keeps each chunk until the context has passed it, unless the chunks
-it still needs exceed `psql-operation-stage-cap-mb`. Only a role that may act as the context's owner can call it.
+it still needs exceed `psql-operation-stage-cap-mb`, and, while it dumps a massive sync, `hive.app_next_iteration` and
+`hive.app_next_block` give the context blocks only up to the last staged chunk boundary below HAF's head
+(`hive.operation_stage_hold`), so that its next range is staged by the time it reads it. Until then each call also records
+whether the stage covered the range in `hafd.operation_stage_attaches`, which `hived` logs as the stage's coverage. Only a role that
+may act as the context's owner can call it.
 Example: `SELECT hive.app_attach_staged_operations( 'hafbe_bal', 17000001, 17010000 );`
 
 #### hive.app_state_provider_import( state_provider, context )

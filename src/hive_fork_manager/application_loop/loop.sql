@@ -371,8 +371,8 @@ BEGIN
 
     ASSERT _override_max_batch IS NULL OR _override_max_batch > 0, 'Custom size of  blocks range is less than 1';
 
-    -- dependency gating: never deliver a block a dependency has not committed
-    __block_limit := hive.app_dependencies_block_limit( _contexts );
+    -- dependency gating: never deliver a block a dependency has not committed, nor one the operation stage holds back
+    __block_limit := hive.app_block_limit( _contexts );
 
     -- A context without stages would never leave wait_for_haf: every iteration would attach it,
     -- process one block and detach it again. Give it the default stages once, persistently.

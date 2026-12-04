@@ -605,6 +605,13 @@ BEGIN
         );
         ALTER EXTENSION hive_fork_manager ADD TABLE hafd.operation_stage_chunks;
     END IF;
+    IF to_regclass('hafd.operation_stage_attaches') IS NULL THEN
+        CREATE UNLOGGED TABLE hafd.operation_stage_attaches (
+            context_name TEXT NOT NULL,
+            covered BOOLEAN NOT NULL
+        );
+        ALTER EXTENSION hive_fork_manager ADD TABLE hafd.operation_stage_attaches;
+    END IF;
 
     -- The table of the removed switch between the 'initplan' and 'c' shapes of the context views. The context
     -- views of either shape are regenerated in the 'c' shape, the only one, by update_extension. Should the update

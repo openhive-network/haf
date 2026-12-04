@@ -1,7 +1,8 @@
 -- The operation stage's chunks, loaded as hived's stager loads them (test.operation_stage_load_chunk): frozen and
 -- all-visible from their COPY FREEZE, seen by applications only once the load commits, attached by
 -- hive.app_attach_staged_operations over the chunks covering a range, and a fallback (NULL) for a range with a chunk
--- missing, past HAF's consistent block, or truncated behind the registry's back.
+-- missing, past HAF's consistent block, or truncated behind the registry's back. Each attach is counted, as covered or
+-- fallback, for hived's coverage line (hive.operation_stage_take_coverage), which counts each one once.
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -57,6 +58,8 @@ BEGIN
         , planned_past_head INTEGER
         , attached_past_head TEXT
         , attached_truncated TEXT
+        , coverage TEXT[]
+        , coverage_taken_again BIGINT
     );
 END;
 $BODY$
@@ -134,6 +137,10 @@ BEGIN
     TRUNCATE hafd.operation_stage_chunk_10001;
     UPDATE public.stage_observations SET attached_truncated = hive.app_attach_staged_operations( 'stage_ctx', 5001, 15000 );
     PERFORM dblink_disconnect( 'stager' );
+    COMMIT;
+
+    UPDATE public.stage_observations SET coverage = ( SELECT array_agg( format( '%s:%s:%s', c.name, c.covered, c.fallback ) ) FROM hive.operation_stage_take_coverage() c );
+    UPDATE public.stage_observations SET coverage_taken_again = ( SELECT count(*) FROM hive.operation_stage_take_coverage() );
 END;
 $BODY$
 ;
@@ -175,6 +182,10 @@ BEGIN
     ASSERT __o.planned_past_head IS NULL, format( 'Chunk %s, past HAF''s consistent block, was planned', __o.planned_past_head );
     ASSERT __o.attached_past_head IS NULL, 'A range past the staged chunks was attached';
     ASSERT __o.attached_truncated IS NULL, 'A range was attached over a chunk truncated behind the registry''s back';
+    -- covered: the committed chunk and the two chunks; fallback: before the load, uncommitted, a chunk missing, past the
+    -- head and truncated
+    ASSERT __o.coverage = ARRAY[ 'stage_ctx:2:5' ], format( 'The coverage taken is %s', __o.coverage );
+    ASSERT __o.coverage_taken_again = 0, format( 'The coverage of %s contexts was taken twice', __o.coverage_taken_again );
 
     ASSERT ( SELECT array_agg( first_block ORDER BY first_block ) FROM hafd.operation_stage_chunks ) = ARRAY[ 1, 10001 ]
         , 'The registry does not list exactly the two loaded chunks';
@@ -193,6 +204,8 @@ BEGIN
        AND has_function_privilege( 'hive.operation_stage_create_chunk(integer)', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_register_chunk(integer,bigint)', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_release(bigint,integer,interval,boolean,text[],integer)', 'EXECUTE' )
+       AND has_function_privilege( 'hive.operation_stage_take_coverage()', 'EXECUTE' )
+       AND has_function_privilege( 'hive.operation_stage_hold_key()', 'EXECUTE' )
         , 'hived may not run its stager';
     -- what hive.operation_stage_create_chunk builds its query from
     ASSERT hive.operation_stage_op_types() = ARRAY[ 0, 64, 70 ]::SMALLINT[], 'hived reads other staged types';
@@ -239,6 +252,11 @@ BEGIN
        AND NOT has_function_privilege( 'hive.operation_stage_register_chunk(integer,bigint)', 'EXECUTE' )
        AND NOT has_function_privilege( 'hive.operation_stage_release(bigint,integer,interval,boolean,text[],integer)', 'EXECUTE' )
         , 'An application may load or drop chunks';
+    ASSERT NOT has_function_privilege( 'hive.operation_stage_take_coverage()', 'EXECUTE' )
+       AND NOT has_table_privilege( 'hafd.operation_stage_attaches', 'DELETE' )
+        , 'An application may take the stage''s coverage';
+    ASSERT ( SELECT count(*) FROM hafd.operation_stage_attaches WHERE context_name = 'alice_ctx' AND covered ) = 1
+        , 'An application''s covered attach was not recorded';
 END;
 $BODY$
 ;

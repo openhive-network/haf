@@ -53,6 +53,7 @@ void operation_stage::pg_cancel_freer::operator()( PGcancel* cancel ) const
 operation_stage::operation_stage( std::string db_url, settings stage_settings )
   : _db_url( std::move( db_url ) )
   , _settings( stage_settings )
+  , _coverage_logged_at( fc::time_point::now() )
 {
   _thread = std::thread( [this]{ run(); } );
 }
@@ -155,6 +156,8 @@ void operation_stage::drop_connections()
   pg_cancel_ptr target_cancel;
   pg_cancel_ptr source_cancel;
   std::lock_guard< std::mutex > lock( _mutex );
+  // the hold key goes with the control connection
+  _holding = false;
   conn = std::move( _conn );
   target_cancel = std::move( _target_cancel );
   source_cancel = std::move( _source_cancel );
@@ -204,6 +207,9 @@ void operation_stage::step()
       ( "i", ignored.size() )( "n", consumers )( "mb", _cap_bytes / MB )( "m", RETAIN_MARGIN_BLOCKS )( "c", joined( ignored ) ) );
   _ignored = std::move( ignored );
 
+  update_hold( consumers > 0 );
+  log_coverage();
+
   if ( consumers == 0 && _released )
     return;
   // without consumers it drops every chunk, those of an earlier run or that a reader held at an earlier step too
@@ -234,6 +240,79 @@ void operation_stage::step()
     }
     load_chunk( first_block );
   }
+}
+
+void operation_stage::update_hold( bool has_consumers )
+{
+  std::string unheld_because;
+  if ( !has_consumers )
+    unheld_because = "no context consumes the stage";
+  else
+  {
+    pqxx::nontransaction tx( *_conn );
+    const pqxx::row haf = tx.exec(
+      "SELECT COALESCE( hive.get_sync_state()::TEXT, '' ) AS state, COALESCE( ( SELECT MAX( consistent_block ) FROM hafd.hive_state ), 0 ) AS head" )[ 0 ];
+    const auto now = fc::time_point::now();
+    const int64_t head = haf[ "head" ].as< int64_t >();
+    if ( head != _head )
+    {
+      _head = head;
+      _head_moved_at = now;
+    }
+    if ( haf[ "state" ].as< std::string >() == "LIVE" )
+      unheld_because = "HAF is live";
+    else if ( now - _head_moved_at >= fc::seconds( HOLD_STALL_TIMEOUT.count() ) )
+      unheld_because = "HAF's head " + std::to_string( _head ) + " has not moved for " + std::to_string( HOLD_STALL_TIMEOUT.count() ) + " s";
+  }
+
+  const bool hold = unheld_because.empty();
+  if ( hold == _holding )
+    return;
+
+  pqxx::nontransaction tx( *_conn );
+  if ( hold )
+  {
+    // refused only while another session, another hived's stager, holds the consumers back already: retried next step
+    if ( !tx.exec( "SELECT pg_try_advisory_lock( hive.operation_stage_hold_key() ) AS taken" )[ 0 ][ "taken" ].as< bool >() )
+      return;
+    ilog( "The operation stage holds its consumers back while HAF dumps its massive sync, at HAF's head ${h}: they are given blocks up to the last staged chunk boundary below it, at most 19,999 blocks behind it",
+      ( "h", _head ) );
+  }
+  else
+  {
+    tx.exec( "SELECT pg_advisory_unlock( hive.operation_stage_hold_key() )" );
+    ilog( "The operation stage stops holding its consumers back: ${why}", ( "why", unheld_because ) );
+  }
+  _holding = hold;
+}
+
+void operation_stage::log_coverage()
+{
+  const auto now = fc::time_point::now();
+  if ( now - _coverage_logged_at < fc::seconds( COVERAGE_LOG_INTERVAL.count() ) )
+    return;
+
+  const auto percent = []( int64_t covered, int64_t fallback ) { return covered * 100 / std::max< int64_t >( covered + fallback, 1 ); };
+  std::ostringstream coverage;
+  {
+    pqxx::nontransaction tx( *_conn );
+    for ( const auto& row : tx.exec( "SELECT name, covered, fallback FROM hive.operation_stage_take_coverage()" ) )
+    {
+      const int64_t covered = row[ "covered" ].as< int64_t >();
+      const int64_t fallback = row[ "fallback" ].as< int64_t >();
+      auto& total = _coverage[ row[ "name" ].as< std::string >() ];
+      total.first += covered;
+      total.second += fallback;
+      coverage << ( coverage.tellp() > 0 ? "; " : "" ) << row[ "name" ].as< std::string >() << " " << covered << " covered, "
+        << fallback << " fallback (" << percent( covered, fallback ) << "%), since hived started " << total.first << " covered, "
+        << total.second << " fallback (" << percent( total.first, total.second ) << "%)";
+    }
+  }
+
+  if ( coverage.tellp() > 0 )
+    ilog( "PROFILE: The operation stage's coverage of the consumers' attaches over the last ${t} s: ${c}",
+      ( "t", ( now - _coverage_logged_at ).to_seconds() )( "c", coverage.str() ) );
+  _coverage_logged_at = now;
 }
 
 bool operation_stage::release()
