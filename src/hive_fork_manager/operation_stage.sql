@@ -81,7 +81,11 @@ $BODY$;
 -- the one holding its next block to the stage's front (hive.operation_stage_front); a chunk not staged yet counts as
 -- the average staged chunk, or before any is staged as hafd.operations' average 10,000 blocks. A consumer that needs
 -- more than _cap_bytes is not retained: the stage ignores it until it catches up.
-CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+-- _ignored names the consumers the caller ignores already. With hysteresis, so that a consumer whose need hovers at the
+-- cap is not retained and ignored by turns, one of them is retained again only once it needs _margin_blocks' worth of
+-- average chunks less than _cap_bytes, or no more than the consumer that needs least (it cannot need less). The others
+-- are retained while they need no more than _cap_bytes, so what a retained consumer needs always fits the cap.
+CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}', _margin_blocks INTEGER = 0 )
     RETURNS TABLE( name TEXT, current_block_num INTEGER, needed_bytes BIGINT, retained BOOLEAN )
     LANGUAGE plpgsql
     STABLE
@@ -103,21 +107,29 @@ BEGIN
     END IF;
 
     RETURN QUERY
-    SELECT c.name, c.current_block_num, n.needed, n.needed <= _cap_bytes
-    FROM hive.operation_stage_consumer_contexts() c
-    CROSS JOIN LATERAL (
-        SELECT COALESCE( SUM( COALESCE( sc.bytes, __chunk_bytes ) ), 0 )::BIGINT AS needed
-        FROM generate_series( hive.operation_stage_chunk_of( c.current_block_num + 1 ), __front, 10000 ) k
-        LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
-    ) n
-    ORDER BY c.current_block_num, c.name;
+    SELECT w.name, w.current_block_num, w.needed
+        , w.needed <= _cap_bytes AND (
+               NOT w.name = ANY( COALESCE( _ignored, '{}' ) )
+            OR w.needed + __chunk_bytes * GREATEST( _margin_blocks, 0 ) / 10000 <= _cap_bytes
+            OR w.needed <= w.least_needed
+        )
+    FROM (
+        SELECT c.name, c.current_block_num, n.needed, MIN( n.needed ) OVER () AS least_needed
+        FROM hive.operation_stage_consumer_contexts() c
+        CROSS JOIN LATERAL (
+            SELECT COALESCE( SUM( COALESCE( sc.bytes, __chunk_bytes ) ), 0 )::BIGINT AS needed
+            FROM generate_series( hive.operation_stage_chunk_of( c.current_block_num + 1 ), __front, 10000 ) k
+            LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
+        ) n
+    ) w
+    ORDER BY w.current_block_num, w.name;
 END;
 $BODY$;
 
 -- The first block of the chunk hived's stager loads next, or NULL when there is none to load: the lowest chunk not
 -- staged yet from the one holding the next block of the slowest retained consumer up to the stage's front, while the
--- staged chunks take less than _cap_bytes.
-CREATE OR REPLACE FUNCTION hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
+-- staged chunks take less than _cap_bytes. _ignored and _margin_blocks as for hive.operation_stage_consumers.
+CREATE OR REPLACE FUNCTION hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}', _margin_blocks INTEGER = 0 )
     RETURNS INTEGER
     LANGUAGE plpgsql
     STABLE
@@ -132,7 +144,7 @@ BEGIN
     END IF;
 
     SELECT MIN( c.current_block_num ) INTO __floor
-    FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ) c
+    FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks, _ignored, _margin_blocks ) c
     WHERE c.retained;
     IF __floor IS NULL THEN
         RETURN NULL;
@@ -234,7 +246,8 @@ $BODY$;
 -- that failed before its commit, or emptied with the registry by a crash). A DROP waits at most _lock_timeout for the
 -- locks of the chunk's readers; a chunk it cannot lock is kept for a later call. Returns each chunk it tried to drop,
 -- and whether it dropped it. A dropped chunk drops the temporary views of hive.app_attach_staged_operations over it.
-CREATE OR REPLACE FUNCTION hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN = FALSE )
+-- _ignored and _margin_blocks as for hive.operation_stage_consumers.
+CREATE OR REPLACE FUNCTION hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN = FALSE, _ignored TEXT[] = '{}', _margin_blocks INTEGER = 0 )
     RETURNS TABLE( chunk_table TEXT, dropped BOOLEAN )
     LANGUAGE plpgsql
     VOLATILE
@@ -247,7 +260,7 @@ DECLARE
 BEGIN
     IF NOT _all THEN
         SELECT MIN( c.current_block_num ) INTO __floor
-        FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ) c
+        FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks, _ignored, _margin_blocks ) c
         WHERE c.retained;
     END IF;
 

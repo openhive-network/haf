@@ -8,6 +8,7 @@
 
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -180,23 +181,28 @@ void operation_stage::step()
   read_cap();
 
   int64_t consumers = 0;
-  int64_t retained = 0;
+  std::vector< std::string > ignored;
   {
     pqxx::nontransaction tx( *_conn );
-    const pqxx::row row = tx.exec_params(
-      "SELECT count(*) AS consumers, count(*) FILTER ( WHERE retained ) AS retained FROM hive.operation_stage_consumers( $1, $2 )"
-      , _cap_bytes, LOOKAHEAD_BLOCKS )[ 0 ];
-    consumers = row[ "consumers" ].as< int64_t >();
-    retained = row[ "retained" ].as< int64_t >();
+    for ( const auto& row : tx.exec_params(
+        "SELECT name, retained FROM hive.operation_stage_consumers( $1, $2, " + ignored_array( tx ) + ", $3 )"
+        , _cap_bytes, LOOKAHEAD_BLOCKS, RETAIN_MARGIN_BLOCKS ) )
+    {
+      ++consumers;
+      if ( !row[ "retained" ].as< bool >() )
+        ignored.push_back( row[ "name" ].as< std::string >() );
+    }
   }
+
+  std::sort( ignored.begin(), ignored.end() );
 
   if ( consumers > 0 && !_active )
     ilog( "The operation stage starts: ${n} contexts consume it; it stages up to ${mb} MB of chunks, up to ${l} blocks past the fastest",
       ( "n", consumers )( "mb", _cap_bytes / MB )( "l", LOOKAHEAD_BLOCKS ) );
-  if ( consumers > 0 && consumers - retained != _ignored )
-    ilog( "The operation stage ignores ${i} of its ${n} consumers: each needs more than its ${mb} MB, until it catches up",
-      ( "i", consumers - retained )( "n", consumers )( "mb", _cap_bytes / MB ) );
-  _ignored = consumers - retained;
+  if ( consumers > 0 && ignored != _ignored )
+    ilog( "The operation stage ignores ${i} of its ${n} consumers: each needs more than its ${mb} MB, until it needs ${m} blocks' worth of chunks less or catches up: ${c}",
+      ( "i", ignored.size() )( "n", consumers )( "mb", _cap_bytes / MB )( "m", RETAIN_MARGIN_BLOCKS )( "c", joined( ignored ) ) );
+  _ignored = std::move( ignored );
 
   if ( consumers == 0 && _released )
     return;
@@ -219,7 +225,9 @@ void operation_stage::step()
     int32_t first_block = 0;
     {
       pqxx::nontransaction tx( *_conn );
-      const pqxx::result next = tx.exec_params( "SELECT hive.operation_stage_next_chunk( $1, $2 ) AS first_block", _cap_bytes, LOOKAHEAD_BLOCKS );
+      const pqxx::result next = tx.exec_params(
+        "SELECT hive.operation_stage_next_chunk( $1, $2, " + ignored_array( tx ) + ", $3 ) AS first_block"
+        , _cap_bytes, LOOKAHEAD_BLOCKS, RETAIN_MARGIN_BLOCKS );
       if ( next[ 0 ][ "first_block" ].is_null() )
         return;
       first_block = next[ 0 ][ "first_block" ].as< int32_t >();
@@ -236,8 +244,8 @@ bool operation_stage::release()
     pqxx::nontransaction tx( *_conn );
     const std::string lock_timeout = std::to_string( DROP_LOCK_TIMEOUT.count() ) + " ms";
     for ( const auto& row : tx.exec_params(
-        "SELECT chunk_table, dropped FROM hive.operation_stage_release( $1, $2, $3::INTERVAL )"
-        , _cap_bytes, LOOKAHEAD_BLOCKS, lock_timeout ) )
+        "SELECT chunk_table, dropped FROM hive.operation_stage_release( $1, $2, $3::INTERVAL, FALSE, " + ignored_array( tx ) + ", $4 )"
+        , _cap_bytes, LOOKAHEAD_BLOCKS, lock_timeout, RETAIN_MARGIN_BLOCKS ) )
       ( row[ "dropped" ].as< bool >() ? dropped : kept ).push_back( row[ "chunk_table" ].as< std::string >() );
   }
 
@@ -247,6 +255,16 @@ bool operation_stage::release()
     ilog( "The operation stage keeps ${n} chunks a reader held for over ${ms} ms, to drop later: ${c}",
       ( "n", kept.size() )( "ms", DROP_LOCK_TIMEOUT.count() )( "c", joined( kept ) ) );
   return kept.empty();
+}
+
+std::string operation_stage::ignored_array( pqxx::transaction_base& tx ) const
+{
+  std::ostringstream array;
+  array << "ARRAY[";
+  for ( const auto& name : _ignored )
+    array << ( &name == &_ignored.front() ? "" : ", " ) << tx.quote( name );
+  array << "]::TEXT[]";
+  return array.str();
 }
 
 void operation_stage::load_chunk( int32_t first_block )
