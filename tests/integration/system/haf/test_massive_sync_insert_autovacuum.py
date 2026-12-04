@@ -46,6 +46,7 @@ DROP FUNCTION public.wait_for_advisory_lock();
 HIVED_WAITS_FOR_LOCK = (
     "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
     f"WHERE l.locktype = 'advisory' AND l.objid = {ADVISORY_LOCK_KEY} AND NOT l.granted AND a.usename = 'hived'"
+    " AND a.datname = current_database()"
 )
 INSERT_THRESHOLDS = (
     "SELECT relname::text, opt FROM pg_class, unnest(reloptions) AS opt "
@@ -109,7 +110,10 @@ def wait_until_hived_disconnected(engine: sqlalchemy.Engine) -> None:
     with engine.connect() as conn:
         while (
             conn.execute(
-                text("SELECT count(*) FROM pg_stat_activity WHERE usename = 'hived'")
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE usename = 'hived' AND datname = current_database()"
+                )
             ).scalar_one()
             > 0
         ):

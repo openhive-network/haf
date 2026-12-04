@@ -286,7 +286,7 @@ def test_operation_stage_serves_a_detached_consumer(haf_node: HafNode) -> None:
     assert LOAD_LINE in log, "the stager never loaded a chunk"
     set_consumer(engine, "loop.current_stage = hafd.live_stage()")
     wait_until_stage_dropped(engine)
-    assert STOP_LINE in haf_log(haf_node), "the stager never logged its stop"
+    wait_until(lambda: STOP_LINE in haf_log(haf_node), "the stager logging its stop")
     engine.dispose()
 
 
@@ -363,8 +363,8 @@ def test_operation_stage_serves_a_consumer_after_hived_goes_live(
     # WHEN the consumer goes live, THEN every chunk is dropped and the stager stops
     set_consumer(engine, "loop.current_stage = hafd.live_stage()")
     wait_until_stage_dropped(engine)
-    log = haf_log(haf_node)
-    assert log.find(STOP_LINE, log.index(LIVE_LINE)) > 0, (
-        "the stager did not log its stop after hived went live"
+    wait_until(
+        lambda: STOP_LINE in haf_log(haf_node).partition(LIVE_LINE)[2],
+        "the stager logging its stop after hived went live",
     )
     engine.dispose()
