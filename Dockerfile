@@ -218,6 +218,21 @@ RUN <<-EOF
   fi
 
   # Files already owned by hived (we're running as hived)
+
+  # Group the executables the instance stage copies, one directory per image layer, by what
+  # makes them change: fc/RocksDB, hive, HAF code, hived. Copying a directory gives the target
+  # directory the source directory's mtime, and the files keep theirs, so with every mtime fixed
+  # a layer's digest depends only on the executables' contents, not on when they were built.
+  IMAGE_BIN_DIR="/home/hived/image-bin"
+  mkdir -p "${IMAGE_BIN_DIR}/fc" "${IMAGE_BIN_DIR}/hive" "${IMAGE_BIN_DIR}/haf" "${IMAGE_BIN_DIR}/hived"
+  ln "${INSTALLATION_DIR}/get_dev_key" "${INSTALLATION_DIR}/sst_dump" "${IMAGE_BIN_DIR}/fc/"
+  ln "${INSTALLATION_DIR}/cli_wallet" "${INSTALLATION_DIR}/block_log_util" "${INSTALLATION_DIR}/compress_block_log" "${IMAGE_BIN_DIR}/hive/"
+  if [ "${HIVE_CONVERTER_BUILD}" = "ON" ]; then
+    ln "${INSTALLATION_DIR}/blockchain_converter" "${IMAGE_BIN_DIR}/hive/"
+  fi
+  ln "${INSTALLATION_DIR}/op_body_filter" "${IMAGE_BIN_DIR}/haf/"
+  ln "${INSTALLATION_DIR}/hived" "${IMAGE_BIN_DIR}/hived/"
+  find "${IMAGE_BIN_DIR}" -exec touch -d @0 {} +
 EOF
 
 FROM minimal-runtime AS instance
@@ -276,17 +291,13 @@ RUN mkdir -p /home/hived/bin && \
     mkdir /home/hived/datadir && \
     chown -Rc hived:users /home/hived/
 
-# Copy necessary binaries, blockchain_converter is optional
-COPY --from=build --chown=hived:users \
-  /home/hived/bin/hived \
-  /home/hived/bin/cli_wallet \
-  /home/hived/bin/compress_block_log \
-  /home/hived/bin/get_dev_key \
-  /home/hived/bin/blockchain_converte[r] \
-  /home/hived/bin/block_log_util \
-  /home/hived/bin/sst_dump \
-  /home/hived/bin/op_body_filter \
-  /home/hived/bin/
+# Copy the executables one group per layer, least frequently changing first, so an upgrade
+# downloads only the groups whose contents changed. The hive group holds blockchain_converter
+# only when it is built (HIVE_CONVERTER_BUILD=ON).
+COPY --from=build --chown=hived:users /home/hived/image-bin/fc/ /home/hived/bin/
+COPY --from=build --chown=hived:users /home/hived/image-bin/hive/ /home/hived/bin/
+COPY --from=build --chown=hived:users /home/hived/image-bin/haf/ /home/hived/bin/
+COPY --from=build --chown=hived:users /home/hived/image-bin/hived/ /home/hived/bin/
 
 COPY --from=build --chown=hived:users /home/hived/hive_base_config/faketime/src/libfaketime*.so.1 \
   /home/hived/hive_base_config/faketime/src/
