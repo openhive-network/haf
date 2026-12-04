@@ -26,7 +26,10 @@ MIN_REPLAYED_BLOCKS = 24_000
 # Three whole chunks, so that a consumer moved past the first one in live gets a new one within its lookahead.
 LIVE_GENERATED_BLOCKS = 40_000
 LIVE_MIN_REPLAYED_BLOCKS = 30_000
-# The mock consumer is paced, so the replay waits for it and the stager loads chunks while it still reads them.
+# The mock consumer is paced, so the replay waits for it and the stager loads chunks while it still reads them. The
+# generated blocks hold about one operation each, so the lead is bounded by the blocks alone: a density-aware lead of
+# MAX_LEAD blocks would allow more operations than are replayed, and the replay would finish before the stager loaded
+# a chunk the consumer still reads.
 MAX_LEAD = 2_000
 APP_STEP = 100
 APP_STEP_INTERVAL_SECONDS = 0.5
@@ -38,17 +41,41 @@ START_LINE = "The operation stage starts"
 LOAD_LINE = "PROFILE: The operation stage loaded hafd.operation_stage_chunk_"
 STOP_LINE = "The operation stage stops: no context consumes it"
 LIVE_LINE = "PROFILE: Entering LIVE sync"
+PAUSE_LINE = f"Massive sync pacing pauses block dumping: context {CONTEXT}"
 
 
-def hived_stages_operations() -> bool:
-    """Whether the hived under test runs the operation stage (its psql-operation-stage option)."""
-    help_text = subprocess.run(
+# test-tools' NodeConfig has no member for the option, so it goes to hived on the command line. The class is built
+# with type() because a class statement subclassing test-tools' untyped NodeArguments fails strict type checking.
+_NodeArgumentsWithPacing = type(
+    "_NodeArgumentsWithPacing",
+    (tt.NodeArguments,),
+    {
+        "__annotations__": {"psql_massive_sync_pacing_dense_ops_per_block": str | None},
+        "psql_massive_sync_pacing_dense_ops_per_block": None,
+    },
+)
+
+
+def hived_help() -> str:
+    help_text: str = subprocess.run(
         [paths_to_executables.get_path_of("hived"), "--help"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    return "--psql-operation-stage" in help_text
+    return help_text
+
+
+def hived_stages_operations() -> bool:
+    """Whether the hived under test runs the operation stage (its psql-operation-stage option)."""
+    return "--psql-operation-stage" in hived_help()
+
+
+def block_lead_arguments() -> tt.NodeArguments | None:
+    """Arguments that bound the lead by the blocks alone; none for a hived whose lead is in blocks only anyway."""
+    if "--psql-massive-sync-pacing-dense-ops-per-block" not in hived_help():
+        return None
+    return _NodeArgumentsWithPacing(psql_massive_sync_pacing_dense_ops_per_block="0")
 
 
 def create_block_log(
@@ -72,7 +99,12 @@ def create_block_log(
     return init_node, stop_block
 
 
-def replay(haf_node: HafNode, init_node: tt.InitNode, stop_block: int) -> None:
+def replay(
+    haf_node: HafNode,
+    init_node: tt.InitNode,
+    stop_block: int,
+    arguments: tt.NodeArguments | None = None,
+) -> None:
     """Replays init_node's block log up to stop_block, leaving hived in API mode."""
     # The generated blocks are 3 s apart, so the block log's head is hours ahead of the wall clock; on the real
     # clock hived would leave API mode at once. It runs on a clock that starts at that head instead.
@@ -80,6 +112,7 @@ def replay(haf_node: HafNode, init_node: tt.InitNode, stop_block: int) -> None:
         replay_from=init_node.block_log,
         stop_at_block=stop_block,
         wait_for_live=False,
+        arguments=arguments,
         time_control=tt.StartTimeControl(start_time="head_block_time"),
         # test-tools counts the replay, paused for the mock application, against the wait for API mode
         timeout=REPLAY_TIMEOUT_SECONDS,
@@ -269,7 +302,7 @@ def test_operation_stage_serves_a_detached_consumer(haf_node: HafNode) -> None:
 
     # WHEN
     try:
-        replay(haf_node, init_node, stop_block)
+        replay(haf_node, init_node, stop_block, arguments=block_lead_arguments())
     finally:
         app.join()
         consumer_engine.dispose()
@@ -278,10 +311,11 @@ def test_operation_stage_serves_a_detached_consumer(haf_node: HafNode) -> None:
 
     # THEN
     assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    log = haf_log(haf_node)
+    assert PAUSE_LINE in log, "the replay never waited for the paced consumer"
     assert staged_reads, "the consumer never attached a staged range"
     # every generated block has its producer_reward operation, a staged type
     assert min(staged_reads) > 0, "an attached range of blocks has no operations"
-    log = haf_log(haf_node)
     assert START_LINE in log, "the stager never started"
     assert LOAD_LINE in log, "the stager never loaded a chunk"
     set_consumer(engine, "loop.current_stage = hafd.live_stage()")
