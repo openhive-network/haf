@@ -18,6 +18,10 @@ ARG CI_IMAGE_TAG=ubuntu26.04-pg${POSTGRES_VERSION}-1
 ARG BUILD_IMAGE_TAG
 ARG IMAGE_TAG_PREFIX
 
+# ON builds the shared-library variant on hive's (HIVE_BUILD_SHARED_LIBS): thin executables, with the shared libraries
+# they and HAF's PostgreSQL modules load in /home/hived/bin/lib. Unset (the default) or OFF builds the static image.
+ARG HIVE_BUILD_SHARED_LIBS
+
 FROM registry.gitlab.syncad.com/hive/hive/minimal-runtime:ubuntu26.04-1 AS minimal-runtime-pg18
 ARG POSTGRES_18_MINOR_VERSION
 ENV POSTGRES_MINOR_VERSION=${POSTGRES_18_MINOR_VERSION}
@@ -175,6 +179,9 @@ ENV HIVE_CONVERTER_BUILD=${HIVE_CONVERTER_BUILD}
 ARG HIVE_LINT=OFF
 ENV HIVE_LINT=${HIVE_LINT}
 
+ARG HIVE_BUILD_SHARED_LIBS
+ENV HIVE_BUILD_SHARED_LIBS=${HIVE_BUILD_SHARED_LIBS:-OFF}
+
 ARG HIVE_SUBDIR=.
 ENV HIVE_SUBDIR=${HIVE_SUBDIR}
 
@@ -203,11 +210,19 @@ RUN <<-EOF
   INSTALLATION_DIR="/home/hived/bin"
   mkdir -p "${INSTALLATION_DIR}"
 
+  # hive's build.sh puts the shared variant's libraries in ${INSTALLATION_DIR}/lib, where HAF's PostgreSQL modules,
+  # installed in PostgreSQL's own directory, are linked to find them.
+  SHARED_LIBS_ARGS=()
+  if [ "${HIVE_BUILD_SHARED_LIBS}" = "ON" ]; then
+    SHARED_LIBS_ARGS=( --cmake-arg="-DHIVE_BUILD_SHARED_LIBS=ON" --cmake-arg="-DHAF_SHARED_LIBRARY_DIR=${INSTALLATION_DIR}/lib" )
+  fi
+
   "${HAF_SOURCE_DIR}/scripts/build.sh" --haf-source-dir="${HAF_SOURCE_DIR}" --haf-binaries-dir="./build" \
   --cmake-arg="-DBUILD_HIVE_TESTNET=${BUILD_HIVE_TESTNET}" \
   --cmake-arg="-DENABLE_SMT_SUPPORT=${ENABLE_SMT_SUPPORT}" \
   --cmake-arg="-DHIVE_CONVERTER_BUILD=${HIVE_CONVERTER_BUILD}" \
   --cmake-arg="-DHIVE_LINT=${HIVE_LINT}" \
+  "${SHARED_LIBS_ARGS[@]}" \
   --flat-binary-directory="${INSTALLATION_DIR}" \
   --clean-after-build
 
@@ -232,10 +247,30 @@ RUN <<-EOF
   fi
   ln "${INSTALLATION_DIR}/op_body_filter" "${IMAGE_BIN_DIR}/haf/"
   ln "${INSTALLATION_DIR}/hived" "${IMAGE_BIN_DIR}/hived/"
+
+  # The shared variant's libraries, in groups of their own ahead of the executables': the third-party ones (those the
+  # build did not make), then hive's, which change with the hive submodule. HAF's own libraries join HAF's executables:
+  # sql_serializer's, and hive_utilities', which embeds HAF's revision for hived --version. Only the libraries the
+  # image's executables (as installed, next to lib/) and HAF's PostgreSQL modules load, as their sonames: lib/ also
+  # holds the modules themselves (installed in PostgreSQL's directory) and the libraries of the tests the build made.
+  if [ "${HIVE_BUILD_SHARED_LIBS}" = "ON" ]; then
+    mapfile -t loaded_libraries < <(
+      find "${IMAGE_BIN_DIR}" -type f -printf "${INSTALLATION_DIR}/%f\\n" \
+        | xargs ldd "${INSTALLATION_DIR}/lib/libhfm-"*.so "${INSTALLATION_DIR}/lib/libquery_supervisor.so" \
+        | awk -v lib_dir="${INSTALLATION_DIR}/lib/" '$2 == "=>" && index($3, lib_dir) == 1 { print $1 }' | sort -u)
+    mkdir -p "${IMAGE_BIN_DIR}/third-party/lib" "${IMAGE_BIN_DIR}/hive-lib/lib" "${IMAGE_BIN_DIR}/haf/lib"
+    for name in "${loaded_libraries[@]}"; do
+      case "${name}" in
+        libsql_serializer_plugin.so|libhive_utilities.so) group=haf ;;
+        *) if [ -e "/home/hived/build/lib/${name}" ]; then group=hive-lib; else group=third-party; fi ;;
+      esac
+      cp -L "${INSTALLATION_DIR}/lib/${name}" "${IMAGE_BIN_DIR}/${group}/lib/"
+    done
+  fi
   find "${IMAGE_BIN_DIR}" -exec touch -d @0 {} +
 EOF
 
-FROM minimal-runtime AS instance
+FROM minimal-runtime AS instance-base
 
 ARG POSTGRES_VERSION
 
@@ -291,9 +326,19 @@ RUN mkdir -p /home/hived/bin && \
     mkdir /home/hived/datadir && \
     chown -Rc hived:users /home/hived/
 
+# The shared variant's library groups come first, each in a layer of its own: they change least often. Only a
+# build that sets HIVE_BUILD_SHARED_LIBS has these layers (a stage name cannot be ON's or OFF's uppercase), so the
+# default image is as before; the wildcards match nothing, and the layers are empty, when it is set to OFF.
+FROM instance-base AS instance-base-with-libraries
+COPY --from=build --chown=hived:users /home/hived/image-bin/third-party* /home/hived/bin/
+COPY --from=build --chown=hived:users /home/hived/image-bin/hive-lib* /home/hived/bin/
+
+FROM instance-base${HIVE_BUILD_SHARED_LIBS:+-with-libraries} AS instance
+
 # Copy the executables one group per layer, least frequently changing first, so an upgrade
 # downloads only the groups whose contents changed. The hive group holds blockchain_converter
-# only when it is built (HIVE_CONVERTER_BUILD=ON).
+# only when it is built (HIVE_CONVERTER_BUILD=ON); in the shared variant the haf group also
+# holds HAF's own libraries.
 COPY --from=build --chown=hived:users /home/hived/image-bin/fc/ /home/hived/bin/
 COPY --from=build --chown=hived:users /home/hived/image-bin/hive/ /home/hived/bin/
 COPY --from=build --chown=hived:users /home/hived/image-bin/haf/ /home/hived/bin/

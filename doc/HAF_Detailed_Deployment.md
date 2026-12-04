@@ -32,6 +32,16 @@ where:
 
 The above command will result in creation of a local docker image: `registry.gitlab.syncad.com/hive/haf:local`
 
+### Building the shared-library variant
+
+By default the executables and the `libhfm` PostgreSQL module are statically linked, each with its own copy of hive and its dependencies. The shared-library variant (hive's `HIVE_BUILD_SHARED_LIBS`) builds hive, fc, RocksDB, `sql_serializer` and the other libraries as shared libraries instead, which thin executables and `libhfm` load from `/home/hived/bin/lib`. The image holds them in layers of their own (third-party libraries, then hive's, then HAF's with the executables), so an upgrade downloads only the ones that changed:
+
+```
+./haf/scripts/ci-helpers/build_instance.sh local-shared ./haf registry.gitlab.syncad.com/hive/haf --build-shared-libs
+```
+
+It passes `--build-arg HIVE_BUILD_SHARED_LIBS=ON` to the Dockerfile. CI builds and tests it, as `<image>:<commit>-shared`, only in a pipeline run with `HAF_SHARED_VARIANT=true`.
+
 ### Building a HAF docker image from a specific git commit hash
 
 A HAF instance image can also be built from a specific git commit hash in the HAF repo using the `build_instance4commit.sh` script below:
@@ -226,6 +236,8 @@ ninja
 ```
 
 You can also use the [scripts/build.sh](./scripts/build.sh) script which encapsulates the steps above. It only needs paths to the source and binary directories (see --help message for details).
+
+`-DHIVE_BUILD_SHARED_LIBS=ON` builds the shared-library variant, which needs Boost's shared libraries. PostgreSQL loads HAF's modules from its own directory; they find hive's shared libraries in `HAF_SHARED_LIBRARY_DIR`, by default the build directory's `lib`, so keep the build directory where it is when installing the modules from it.
 
 # Setup of a directly-hosted HAF server
 

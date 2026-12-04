@@ -61,6 +61,13 @@ if( "${CMAKE_GENERATOR}" STREQUAL "Ninja" )
     ENABLE_NINJA_COLORFUL_OUTPUT()
 endif()
 
+# hive's shared-library variant still looks up the static OpenSSL, and where its libcrypto.a needs zlib (as Ubuntu's
+# does) FindOpenSSL caches the static zlib, which the shared fc then links and cannot (it is not position independent).
+# The shared zlib, found first, is the one both get.
+IF( HIVE_BUILD_SHARED_LIBS )
+  FIND_LIBRARY( ZLIB_LIBRARY_RELEASE NAMES libz.so )
+ENDIF()
+
 ADD_SUBDIRECTORY( hive EXCLUDE_FROM_ALL )
 
 # Read whole HAF revision (using already imported Git tools from Hive project)
@@ -119,6 +126,16 @@ GET_RUNTIME_POSTGRES_VARIABLES()
 
 set(CMAKE_INSTALL_RPATH ${POSTGRES_LIBDIR})
 SET(CMAKE_INSTALL_PREFIX ${POSTGRES_LIBDIR} CACHE PATH "DEFAULT PREFIX" FORCE)
+
+# hive's shared-library variant: hive sets its flags in its own directory, HAF's targets get the same ones here.
+IF( HIVE_BUILD_SHARED_LIBS )
+  ADD_COMPILE_OPTIONS( -fno-semantic-interposition )
+  STRING( APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic-functions -Wl,--disable-new-dtags" )
+  STRING( APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--disable-new-dtags" )
+  # Where HAF's PostgreSQL modules, which PostgreSQL loads from its own directory, find hive's shared libraries.
+  SET( HAF_SHARED_LIBRARY_DIR "${CMAKE_BINARY_DIR}/lib" CACHE PATH
+       "Directory holding hive's shared libraries where HAF's PostgreSQL modules run (the image's /home/hived/bin/lib)" )
+ENDIF()
 
 ENABLE_TESTING()
 

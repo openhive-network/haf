@@ -26,6 +26,16 @@ MACRO( ADD_RUNTIME_LOADED_LIB )
     # Only the module's own object files (the PG entry points) stay exported.
     TARGET_LINK_OPTIONS( ${target_name} PRIVATE "LINKER:--exclude-libs,ALL" )
 
+    # In hive's shared-library variant fc and hive_protocol are shared libraries, which both modules load once.
+    # The module finds them through its RPATH, which (unlike RUNPATH) also leads the libraries it loads to the ones
+    # they load, as Boost's load one another. The build tree's copy gets the same path, since the image and
+    # setup_postgres.sh install that copy.
+    IF( HIVE_BUILD_SHARED_LIBS )
+        SET_TARGET_PROPERTIES( ${target_name} PROPERTIES
+            INSTALL_RPATH "${HAF_SHARED_LIBRARY_DIR}"
+            BUILD_WITH_INSTALL_RPATH ON )
+    ENDIF()
+
     SETUP_COMPILER( ${target_name} )
     SETUP_CLANG_TIDY( ${target_name} )
 
