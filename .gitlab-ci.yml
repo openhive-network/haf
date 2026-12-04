@@ -2132,6 +2132,9 @@ op_body_filter_tests_shared:
   needs:
     - job: haf_image_build_testnet_shared
       artifacts: true
+  variables:
+    # Run in place: the shared executable loads its libraries from the lib/ beside it
+    OP_BODY_FILTER_PATH: "$CI_PROJECT_DIR/haf-testnet-shared-binaries/op_body_filter"
 
 # The shared hived and its lib/, copied out of the image, replaying into the shared image's PostgreSQL and libhfm
 replay_with_haf_shared:
