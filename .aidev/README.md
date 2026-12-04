@@ -606,3 +606,28 @@ docker run --rm --entrypoint /aidev/shared-haf/seed.sh \
 
 To serve two versions at once,
 add a second service of the same shape with its own port name.
+
+## The published HAF image (`publish:`)
+
+CI runs no pipeline for `aidev/integration`, so AIDEV publishes the HAF instance
+image itself: after every promote it pushes `registry.gitlab.syncad.com/hive/haf:<sha8>`
+for the landed commit and moves `hive/haf:integration` to it (aidev
+`docs/operations/project-release.md`, *Publishing*). The build is the one CI's
+`haf_image_build` runs through `scripts/ci-helpers/build_instance.sh` (target
+`instance`, mainnet, PostgreSQL 18), logged in as `hive-registry` (aidev-bot's
+login, a project secret). The testnet, mirrornet and pg17 images still come from CI.
+
+AIDEV builds from a `git archive` export with the submodules filled in and no
+`.git`. `cmake/git_export_revision.cmake` then answers the revisions HAF and hive
+read from git: HAF's from the `AIDEV_COMMIT_SHA` build argument (so the
+`hive_fork_manager` version is the commit's, as in CI), each submodule's from
+`.aidev-submodules`, and hived's revision date from `AIDEV_COMMIT_DATE`. It also
+gives each submodule a `.git` that holds only `HEAD`, which is enough for hive's
+own `git rev-parse HEAD` on RocksDB. A tree with `.git` builds exactly as before.
+
+The image declares `inputs`, the paths the Dockerfile builds it from. A promote
+that touches none of them (only `tests/`, `docs/`, `.aidev/`, `.gitlab-ci.yml`
+and so on) builds nothing and tags the previous digest as the new `:<sha8>`
+(`reused-unchanged` in the promote's publish record). That image keeps the
+commit it was built from in `HAF_COMMIT`, its revision label and its extension
+version. Resolve it by tag, not by label.

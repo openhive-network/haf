@@ -169,4 +169,34 @@ sandbox:
         HAF_VERSION: "89bfbe789932cce33700985cb89f5ee2ca47d849"
         HAF_SHARED_DATA_ROOT: "/haf-pool/aidev-shared-haf"
 
+# The HAF instance image (hive/haf:<sha8>, what the stacks and perf tests run), published by AIDEV after
+# every promote to aidev/integration: CI runs no pipeline for that branch. Built as CI's haf_image_build
+# builds it through scripts/ci-helpers/build_instance.sh (mainnet, PostgreSQL 18). The build gets no .git;
+# cmake/git_export_revision.cmake takes the revisions from AIDEV_COMMIT_SHA/_DATE and .aidev-submodules.
+# CI keeps building the testnet, mirrornet and pg17 images.
+publish:
+  images:
+    - name: haf
+      repository: "registry.gitlab.syncad.com/hive/haf"
+      dockerfile: "Dockerfile"
+      context: "."
+      target: "instance"
+      args:
+        BUILD_HIVE_TESTNET: "OFF"
+        HIVE_CONVERTER_BUILD: "OFF"
+        HIVE_SUBDIR: "."
+        POSTGRES_VERSION: "18"
+      build_args: [PIP_INDEX_URL, PIP_TRUSTED_HOST, SCCACHE_REDIS]
+      # What the Dockerfile copies: the whole context into the build stage, which compiles hived and HAF from
+      # CMakeLists.txt, cmake/, common_includes/, src/ and the hive submodule (tests/ is configured, but nothing
+      # built from it enters the image), and scripts/ and docker/, which the instance stage copies in whole.
+      # A promote changing none of them re-tags the previous digest; that image keeps the commit it was built
+      # from as its HAF_COMMIT, revision label and hive_fork_manager version, the same bytes a build would give.
+      inputs: ["Dockerfile", ".dockerignore", "CMakeLists.txt", "cmake", "common_includes", "src", "hive",
+               "scripts", "docker"]
+  channels:
+    # No stable channel: AIDEV releases nothing here (`branches` has no stable; develop is reached by handoff).
+    integration: integration
+  credentials: hive-registry
+
 capabilities: []
