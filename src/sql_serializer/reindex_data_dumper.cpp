@@ -63,8 +63,11 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
   }
 
   void reindex_data_dumper::trigger_data_flush( cached_data_t& cached_data, int last_block_num ) {
-    if ( _pacing )
+    if ( _pacing ) {
+      if ( !cached_data.blocks.empty() )
+        _pacing->on_batch_dispatched( cached_data.blocks.front().block_number, last_block_num, static_cast<int64_t>( cached_data.operations.size() ) );
       _pacing->wait_for_registered_contexts();
+    }
 
     if ( _synchronous_mode ) {
       trigger_synchronous_flush( cached_data, last_block_num );

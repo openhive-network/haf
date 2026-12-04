@@ -1132,7 +1132,9 @@ Equivalent of 'hive.app_context_set_forking' for a group of contexts.
 Asks `hived` not to leave the context behind during a massive sync (replay or P2P sync), stored in `hafd.contexts.massive_sync_max_lead`.
 While the context is attached, not in its `live` stage, and trails the head committed by `hive.end_massive_sync` by more than
 `_max_lead_blocks`, `hived` pauses dumping new blocks, which also stops its block application, and resumes once the context is within
-75% of `_max_lead_blocks`. A context that holds the pause for `psql-massive-sync-pacing-max-pause` seconds (default 1800) is ignored
+75% of `_max_lead_blocks`. The lead is density-aware: `_max_lead_blocks` also allows `_max_lead_blocks` times hived's
+`psql-massive-sync-pacing-dense-ops-per-block` (default 20) operations, and the context holds the pause only while it trails by more than
+both, so in the sparse early chain it may trail by more blocks (see src/sql_serializer/README.md). A context that holds the pause for `psql-massive-sync-pacing-max-pause` seconds (default 1800) is ignored
 until it is back within 75%, so a stopped application cannot stall `hived`. Live sync is never paced, and `psql-massive-sync-pacing=false`
 ignores every registration (see src/sql_serializer/README.md). `NULL` or `0` clears the registration; a negative value raises.
 Only a role that may act as the context's owner can call it. Nothing is registered by default. Example: `SELECT hive.app_set_massive_sync_pacing( 'hivemind_app', 3000000 );`
