@@ -42,7 +42,6 @@ cd "$(dirname "$0")/.." || exit 1
 dest=test-results/testnet-libhfm
 shared_lib=src/hive_fork_manager/shared_lib
 image_dir=/home/hived/aidev/testnet-libhfm
-ci_repository="${HFM_FETCH_CI_REPOSITORY:-registry.gitlab.syncad.com/hive/haf/testnet}"
 max_images="${HFM_FETCH_MAX_IMAGES:-5}"
 say() { echo "fetch-candidate-libhfm: $*" >&2; }
 # shellcheck source=.aidev/source-images.sh
@@ -94,36 +93,28 @@ head_tree="$(tree_of HEAD)"
 
 # commits of HEAD that CI tags images with and whose shared_lib tree is HEAD's, newest first
 ci_candidates() {
-    local patterns commit
-    IFS=',' read -ra patterns <<< "$(scripts/ci-helpers/source-patterns.sh)"
-    git rev-list --max-count=50 HEAD -- "${patterns[@]}" tests/unit/ \
-        | while read -r commit; do
-            [ "$(tree_of "$commit")" = "$head_tree" ] && echo "$commit"
-        done
+    local commit
+    ci_source_commits | while read -r commit; do
+        [ "$(tree_of "$commit")" = "$head_tree" ] && echo "$commit"
+    done
 }
 
-# try_ci_image REF: copies REF's libhfm to $work/out and prints the commit it was
-# built from; otherwise prints why not and fails
+# try_ci_image REF: copies REF's libhfm to $work/out and prints the image's id and
+# the commit it was built from; otherwise prints why not and fails
 try_ci_image() {
-    local ref="$1" revision libs started
-    if ! docker image inspect "$ref" > /dev/null 2>&1; then
-        timeout 60 docker manifest inspect "$ref" > /dev/null 2>&1 || { echo "not in the registry"; return 1; }
-        started=$SECONDS
-        timeout "${HFM_FETCH_PULL_TIMEOUT:-600}" docker pull -q "$ref" > /dev/null 2> "$work/pull.err" \
-            || { echo "pull failed after $((SECONDS - started)) s: $(tail -n 1 "$work/pull.err")"; return 1; }
-        say "pulled $ref in $((SECONDS - started)) s"
-    fi
-    revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$ref" 2>/dev/null)"
+    local ref="$1" id revision libs
+    id="$(ci_image_id "$ref")" || { echo "$id"; return 1; }
+    revision="$(ci_image_revision "$id")"
     if [ -n "$revision" ] && git cat-file -e "$revision^{commit}" 2>/dev/null \
         && [ "$(tree_of "$revision")" != "$head_tree" ]; then
         echo "built from $revision, whose shared_lib tree $(tree_of "$revision") is not HEAD's"
         return 1
     fi
-    libs="$(docker run --rm --pull never --network none --entrypoint /bin/sh "$ref" \
+    libs="$(docker run --rm --pull never --network none --entrypoint /bin/sh "$id" \
         -c 'ls /usr/lib/postgresql/*/lib/libhfm-*.so' 2>/dev/null)"
     [ "$(printf '%s\n' "$libs" | grep -c .)" -eq 1 ] || { echo "no single libhfm-*.so: ${libs:-none}"; return 1; }
-    copy_out "$ref" "$libs" "$work/out" && [ -f "$work/out" ] || { echo "could not copy $libs out of it"; return 1; }
-    echo "${revision:-an unlabelled commit}"
+    copy_out "$id" "$libs" "$work/out" && [ -f "$work/out" ] || { echo "could not copy $libs out of it"; return 1; }
+    echo "$id ${revision:-an unlabelled commit}"
 }
 
 ci_tried=()
@@ -134,8 +125,8 @@ else
         [ "${#ci_tried[@]}" -lt "$max_images" ] || break
         ref="$ci_repository:${commit:0:8}"
         if outcome="$(try_ci_image "$ref")"; then
-            say "$ref: ${commit:0:8} and HEAD have the same $shared_lib tree ($head_tree); the image was built from $outcome"
-            hand_over "$work/out" "$ref $(docker image inspect --format '{{ .Id }}' "$ref" 2>/dev/null) (built from $outcome)"
+            say "$ref: ${commit:0:8} and HEAD have the same $shared_lib tree ($head_tree); the image was built from ${outcome#* }"
+            hand_over "$work/out" "$ref ${outcome%% *} (built from ${outcome#* })"
         fi
         ci_tried+=("$ref: $outcome")
     done < <(ci_candidates)

@@ -93,7 +93,7 @@ if [ -n "$hived_dir" ]; then
     hived="the candidate's testnet hived, built from this tree's sources ($sources) by $(cat "$hived_dir/origin" 2>/dev/null || echo 'an unnamed image')"
     printf 'case\thaf-system/hived-candidate\tpass\t0\t%s\n' "$hived" >> "$cases"
 elif [ "$needed" -eq 0 ]; then
-    hived="$candidate_hived_reason, but no testnet hived built from them is in $candidate_hived${mismatch:+ ($mismatch)}: the source image of this tree (.aidev/runtime/Dockerfile.source) builds it, and the full slot's hfm_functional suite or this suite's prepare step (.aidev/prepare-haf-system.sh) hands it over"
+    hived="$candidate_hived_reason, but no testnet hived built from them is in $candidate_hived${mismatch:+ ($mismatch)}: the source image of this tree (.aidev/runtime/Dockerfile.source) or CI's testnet image of a commit with its hived inputs has it, and the full slot's hfm_functional suite or this suite's prepare step (.aidev/prepare-haf-system.sh) hands it over"
     echo "$hived" > "$out/hived"
     printf 'case\thaf-system/hived-candidate\tfail\t0\t%s\t%s\n' "$hived" "$out/hived" >> "$cases"
     report
