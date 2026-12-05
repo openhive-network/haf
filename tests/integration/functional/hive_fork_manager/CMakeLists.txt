@@ -157,6 +157,7 @@ ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_concurrent_interrupted_t
  ADD_SQL_FUNCTIONAL_TEST( hived_api/proc_restore_indexes_partitioned_resume_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/account_operations_partition_cluster_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/account_operations_partition_split_test.sql )
+ ADD_SQL_FUNCTIONAL_TEST( hived_api/account_operations_keeps_foreign_keys_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/concurrent_index_build_commands_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/index_builds_beside_account_operations_reorder_test.sql )
  ADD_SQL_FUNCTIONAL_TEST( hived_api/index_builds_beside_account_operations_copyback_test.sql )

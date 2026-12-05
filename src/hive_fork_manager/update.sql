@@ -355,7 +355,9 @@ hafd.account_operations_default, becomes the default partition of a new hafd.acc
 of account_id, as a new database's default partition holds the rows until the first reorder. The table's indexes and
 constraints are created on the new, empty table under their names, after those of the old table are renamed as the
 default partition's (hive.account_operations_partition_index_name), so that the attach attaches them instead of
-building them, and its foreign keys too, so that it attaches them instead of checking them. The attach is a catalog
+building them, and its foreign keys too, so that it attaches them instead of checking them. Below PostgreSQL 18 the
+foreign keys are dropped instead, and their saved commands deleted, as a new database's partitioned table has none
+there (hive.account_operations_keeps_foreign_keys). The attach is a catalog
 change: a default partition with no other partition has no constraint to check. The renamed table stays in the
 extension and registered for pg_dump, as a new database's default partition is; the new table is added to the
 extension (the update script registers it for pg_dump).
@@ -451,6 +453,19 @@ BEGIN
     FOREACH __statement IN ARRAY __drops LOOP
         EXECUTE __statement;
     END LOOP;
+
+    -- below PostgreSQL 18 the partitioned table takes no NOT VALID foreign key, and a validated one would scan the whole
+    -- table, so there it has none, as a new database's (hive.account_operations_keeps_foreign_keys), nor its default partition
+    IF current_setting( 'server_version_num' )::INTEGER < 180000 THEN
+        FOR __statement IN
+            SELECT format( 'ALTER TABLE hafd.account_operations DROP CONSTRAINT %I', co.conname )
+            FROM pg_constraint co WHERE co.conrelid = __table AND co.contype = 'f' ORDER BY co.conname
+        LOOP
+            EXECUTE __statement;
+            RETURN NEXT __statement;
+        END LOOP;
+        DELETE FROM hafd.indexes_constraints WHERE table_name = 'hafd.account_operations' AND is_foreign_key;
+    END IF;
 
     -- read before the table is renamed, so that they name it hafd.account_operations; the NOT NULL and CHECK constraints
     -- come with CREATE TABLE ... LIKE, and the foreign keys go last, once the indexes they may need exist
