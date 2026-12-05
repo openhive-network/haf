@@ -45,21 +45,6 @@ bool is_connection_lost(const pqxx::connection* connection, const pqxx::failure&
     || (connection != nullptr && !connection->is_open());
 }
 
-// A server starting up or replaying its WAL after a crash refuses connections with SQLSTATE 57P03,
-// which libpq reports only as the text of the error.
-bool is_database_recovering(const std::string& failure)
-{
-  static const char* const RECOVERY_MESSAGES[] = {
-    "the database system is starting up",
-    "the database system is in recovery mode",
-    "the database system is not yet accepting connections",
-  };
-  for (const char* message : RECOVERY_MESSAGES)
-    if (failure.find(message) != std::string::npos)
-      return true;
-  return false;
-}
-
 /// Decides, for one statement, whether its lost connection is retried: while the database recovers, until the
 /// recovery wait has passed since the first failure; after any other failure, MAX_RETRY_COUNT times.
 class reconnect_wait
@@ -75,7 +60,7 @@ public:
     const auto now = clock::now();
     if (!_first_failure)
       _first_failure = now;
-    const std::chrono::seconds recovery_wait{recovery_wait_seconds.load()};
+    const std::chrono::seconds recovery_wait = transaction_controllers::recovery_wait();
     const auto failing_for = std::chrono::duration_cast<std::chrono::seconds>(now - *_first_failure);
 
     std::chrono::milliseconds delay = RETRY_DELAY;
@@ -556,6 +541,24 @@ bool is_committed(transaction_controller& controller, const std::string& xid)
 void set_recovery_wait(std::chrono::seconds wait)
 {
   recovery_wait_seconds.store(wait.count());
+}
+
+std::chrono::seconds recovery_wait()
+{
+  return std::chrono::seconds{recovery_wait_seconds.load()};
+}
+
+bool is_database_recovering(const std::string& failure)
+{
+  static const char* const RECOVERY_MESSAGES[] = {
+    "the database system is starting up",
+    "the database system is in recovery mode",
+    "the database system is not yet accepting connections",
+  };
+  for (const char* message : RECOVERY_MESSAGES)
+    if (failure.find(message) != std::string::npos)
+      return true;
+  return false;
 }
 
 void run_transaction(transaction_controller& controller, const std::function<void(transaction&)>& unit)

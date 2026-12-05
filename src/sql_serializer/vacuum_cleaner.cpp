@@ -1,8 +1,12 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/vacuum_cleaner.h>
 
+#include <transactions_controller/transaction_controllers.hpp>
+
 #include <fc/log/logger.hpp>
 #include <fc/time.hpp>
+
+#include <exception>
 
 namespace hive { namespace plugins { namespace sql_serializer {
 
@@ -43,31 +47,61 @@ vacuum_cleaner::vacuum_cleaner( std::string db_url )
 void vacuum_cleaner::vacuum( bool is_pruning_enabled, uint32_t block_num )
 {
   if ( block_num % 100'000 == 0 )
-  {
-    try
-    {
-      execute_vacuum_commands( "SELECT hive.get_vacuum_periodic_commands() as vacuum_cmd;" );
-    }
-    catch ( const std::exception& e )
-    {
-      elog( "Error while checking for periodic vacuum requests: ${e}", ( "e", e.what() ) );
-      throw;
-    }
-  }
+    vacuum_unless_database_recovering( "SELECT hive.get_vacuum_periodic_commands() as vacuum_cmd;", "periodic" );
 
   // At prune intervals (every 500k blocks), rewrite the pruned tables to return their space.
   if ( is_pruning_enabled && block_num % 500'000 == 0 )
+    vacuum_unless_database_recovering( "SELECT hive.get_vacuum_full_prune_commands() as vacuum_cmd;", "prune" );
+}
+
+// Runs on the block-applying thread, which waiting out a recovery would stall for up to psql-recovery-wait;
+// a skipped vacuum runs again at the next interval.
+void vacuum_cleaner::vacuum_unless_database_recovering( const std::string& query, const char* kind )
+{
+  std::string failure;
+  std::exception_ptr error;
+  try
   {
-    try
-    {
-      execute_vacuum_commands( "SELECT hive.get_vacuum_full_prune_commands() as vacuum_cmd;" );
-    }
-    catch ( const std::exception& e )
-    {
-      elog( "Error while checking for prune vacuum requests: ${e}", ( "e", e.what() ) );
-      throw;
-    }
+    execute_vacuum_commands( query );
   }
+  catch ( const pqxx::failure& e )
+  {
+    failure = e.what();
+    error = std::current_exception();
+  }
+  catch ( const std::exception& e )
+  {
+    elog( "Error while checking for ${kind} vacuum requests: ${e}", ( "kind", kind )( "e", e.what() ) );
+    throw;
+  }
+  if ( !error )
+    return;
+
+  if ( transaction_controllers::recovery_wait().count() > 0 && is_database_recovering( failure ) )
+  {
+    wlog( "Skipped the ${kind} vacuum: PostgreSQL is starting up or recovering (${e}); it will be retried at the next interval",
+          ( "kind", kind )( "e", failure ) );
+    return;
+  }
+  elog( "Error while checking for ${kind} vacuum requests: ${e}", ( "kind", kind )( "e", failure ) );
+  std::rethrow_exception( error );
+}
+
+// A crash of another backend ends the vacuum's session before PostgreSQL starts refusing connections,
+// so a failure that does not say the server is recovering is checked with a new connection.
+bool vacuum_cleaner::is_database_recovering( const std::string& failure ) const
+{
+  if ( transaction_controllers::is_database_recovering( failure ) )
+    return true;
+  try
+  {
+    pqxx::connection probe( _db_url );
+  }
+  catch ( const pqxx::broken_connection& e )
+  {
+    return transaction_controllers::is_database_recovering( e.what() );
+  }
+  return false;
 }
 
 void vacuum_cleaner::execute_vacuum_commands( const std::string& query )

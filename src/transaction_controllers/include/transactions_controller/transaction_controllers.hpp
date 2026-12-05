@@ -65,6 +65,12 @@ private:
 /// Process-wide: how long a controller keeps reconnecting, measured from the first failure, while PostgreSQL refuses
 /// connections because it is starting up or in crash recovery (SQLSTATE 57P03). 0 retries those like any other failure.
 void set_recovery_wait(std::chrono::seconds wait);
+/// The window set by set_recovery_wait(); 0 when such failures get no more retries than any other.
+std::chrono::seconds recovery_wait();
+
+/// Whether `failure`, the text of a database error, is PostgreSQL refusing a connection because it is starting up
+/// or in crash recovery (SQLSTATE 57P03, which libpq reports only as the text of the error).
+bool is_database_recovering(const std::string& failure);
 
 /// Runs `unit` in a new transaction of `controller` and commits it. When the transaction is lost (transaction_lost),
 /// runs `unit` again in a new transaction, which waits for the database like openTx() does, unless the lost one did
