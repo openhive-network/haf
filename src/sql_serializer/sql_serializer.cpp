@@ -430,6 +430,8 @@ public:
   bool     _lite_schema = false;
 
   bool replay_blocklog = false;
+  // hived's exit-before-sync: a replay is not continued as a P2P sync
+  bool exit_before_sync = false;
 
   uint32_t op_in_block_number = 0;
 
@@ -946,10 +948,11 @@ void sql_serializer_plugin_impl::on_pre_reindex(const reindex_notification& note
 {
   ilog("Entering a reindex init...");
 
+  const bool replay_ends_sync = note.args.stop_replay_at != 0 || exit_before_sync;
   if ( note.args.stop_replay_at ) {
-    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, ( note.args.stop_replay_at - _last_block_num ), note.max_block_number );
+    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, ( note.args.stop_replay_at - _last_block_num ), note.max_block_number, replay_ends_sync );
   } else {
-    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, 0, note.max_block_number );
+    _indexation_state.on_pre_reindex( *currently_caching_data, _last_block_num, 0, note.max_block_number, replay_ends_sync );
   }
   ilog("Leaving a reindex init...");
 }
@@ -1042,7 +1045,8 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-massive-sync-vacuum-span-mb", appbase::bpo::value<uint32_t>()->default_value( massive_sync_vacuum::settings{}.span_mb ), "MB the tables psql-massive-sync-vacuum vacuums grow between its passes. 0 keeps a quarter of shared_buffers. A shorter span freezes pages before applications close to the head read them, so they do not dirty them again setting hint bits, at the cost of more passes and more WAL")
                     ("psql-massive-sync-pacing", appbase::bpo::value<bool>()->default_value( massive_sync_pacing::settings{}.enabled ), "during a massive sync hived pauses dumping blocks while a context registered with hive.app_set_massive_sync_pacing, and not in its live stage (attached or detached), trails the head committed by hive.end_massive_sync by more than its maximum lead, until it is within 75% of it. false ignores the registrations")
                     ("psql-massive-sync-pacing-max-pause", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( massive_sync_pacing::settings{}.max_pause.count() ) ), "seconds a context registered for massive sync pacing may hold block dumping without a break before it is ignored, with a warning, until it is back within 75% of its maximum lead")
-                    ("psql-massive-sync-pacing-release-distance", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.release_distance ), "massive sync pacing ends once HAF's head is within this many blocks of the block the massive sync ends at: the block log's head, or the block hived stops at, in a replay; the network head, estimated from the head block's time, in a P2P sync. So HAF reaches it, and starts its index phase, while the paced contexts finish. 0 paces to the end")
+                    ("psql-massive-sync-pacing-stall-time", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( massive_sync_pacing::settings{}.stall_time.count() ) ), "seconds a context registered for massive sync pacing may go without moving (neither its current block nor the last call of its application to the API that moves it changes) before it is not paced, as one whose application is not running, until it moves. 0 paces such a context anyway, up to psql-massive-sync-pacing-max-pause")
+                    ("psql-massive-sync-pacing-release-distance", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.release_distance ), "massive sync pacing ends once HAF's head is within this many blocks of the block the massive sync ends at: the block hived stops at, or the block log's head, in a replay that ends the sync (a stop block, or exit-before-sync); otherwise the network head, estimated from the head block's time, when higher, as a replay goes on to a P2P sync. So HAF reaches it, and starts its index phase, while the paced contexts finish. 0 paces to the end")
                     ("psql-massive-sync-pacing-mode", appbase::bpo::value<std::string>()->default_value( to_string( pacing_rule::settings{}.mode ) ), "what massive sync pacing bounds a registered context's lead against: `head` the last block it may be given (HAF's committed head, or its operation stage hold); `spread` the block of the fastest paced context, when lower, so a context that falls behind the others holds HAF only once it trails the fastest by its maximum lead, while the fastest is bounded by the head; `slack` the head, but a context whose lag behind the head is no larger than psql-massive-sync-pacing-slack-window seconds before, so it keeps up with the head, may trail by psql-massive-sync-pacing-slack-factor times its maximum lead")
                     ("psql-massive-sync-pacing-slack-window", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( pacing_rule::settings{}.slack_window.count() ) ), "in psql-massive-sync-pacing-mode slack: seconds over which a context must keep its lag behind the head from growing to be allowed its slack cap")
                     ("psql-massive-sync-pacing-slack-factor", appbase::bpo::value<uint32_t>()->default_value( pacing_rule::settings{}.slack_factor ), "in psql-massive-sync-pacing-mode slack: the slack cap of a context that keeps up with the head, in times its maximum lead (blocks and operations)")
@@ -1110,6 +1114,7 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
     , massive_sync_pacing::settings{
           options["psql-massive-sync-pacing"].as<bool>()
         , std::chrono::seconds( options["psql-massive-sync-pacing-max-pause"].as<uint32_t>() )
+        , std::chrono::seconds( options["psql-massive-sync-pacing-stall-time"].as<uint32_t>() )
         , options["psql-massive-sync-pacing-dense-ops-per-block"].as<uint32_t>()
         , options["psql-massive-sync-pacing-release-distance"].as<uint32_t>()
         , pacing_rule::settings{
@@ -1127,6 +1132,7 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
   // settings
   my->psql_index_threshold = options["psql-index-threshold"].as<uint32_t>();
   my->psql_dump_account_operations = options["psql-enable-account-operations-dump"].as<bool>();
+  my->exit_before_sync = options.count( "exit-before-sync" ) && options["exit-before-sync"].as<bool>();
 
   my->currently_caching_data = std::make_unique<cached_data_t>( default_reservation_size );
 

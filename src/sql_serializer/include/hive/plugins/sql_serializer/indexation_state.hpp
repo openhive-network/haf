@@ -61,8 +61,9 @@ namespace hive::plugins::sql_serializer {
       indexation_state& operator=( indexation_state&& ) = delete;
       indexation_state( indexation_state&& ) = delete;
 
-      /// replay_target: the last block the replay applies, the block log's head or the block hived stops at
-      void on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add, uint32_t replay_target );
+      /// replay_target: the last block the replay applies, the block log's head or the block hived stops at;
+      /// replay_ends_sync: hived does not go on to a P2P sync after it (a stop block, or exit-before-sync)
+      void on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add, uint32_t replay_target, bool replay_ends_sync );
       void on_post_reindex( cached_data_t& cached_data, uint32_t last_block_num, uint32_t _stop_replay_at );
       void on_end_of_syncing( cached_data_t& cached_data, int last_block_num );
       void on_first_block( int last_block_num );
@@ -105,6 +106,10 @@ namespace hive::plugins::sql_serializer {
       void force_trigger_flush_with_all_data( cached_data_t& cached_data, int last_block_num );
       bool can_move_to_livesync() const;
       uint32_t expected_number_of_blocks_to_sync() const;
+      /// The block the current massive sync ends at, for massive sync pacing's release.
+      uint32_t massive_sync_end() const;
+      /// The pacing of the current massive sync, made on its first dumper; null when psql-massive-sync-pacing is off.
+      std::shared_ptr< massive_sync_pacing > massive_sync_pacing_for_dumper();
 
       INDEXATION get_state() const;
       void set_state( INDEXATION _new_state );
@@ -127,8 +132,12 @@ namespace hive::plugins::sql_serializer {
       const std::shared_ptr< insert_autovacuum_restorer > _insert_autovacuum;
       const massive_sync_vacuum::settings _massive_sync_vacuum;
       const massive_sync_pacing::settings _massive_sync_pacing;
-      /// where massive sync pacing's release is measured from in a replay; 0: not known
+      /// where massive sync pacing's release is measured from during a replay; 0: not in a replay, or not known
       uint32_t _replay_target = 0;
+      /// the replay is the whole massive sync: hived does not go on to a P2P sync after it
+      bool _replay_ends_sync = false;
+      /// paces the massive sync from its first dumper to its end, across a replay's switch to a P2P sync
+      std::shared_ptr< massive_sync_pacing > _pacing;
 
       hive::chain::database::signal_connection_ptr _on_irreversible_block_conn;
       std::shared_ptr< data_dumper > _dumper;

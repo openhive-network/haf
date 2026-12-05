@@ -859,9 +859,12 @@ $BODY$;
 -- is finalizing (hive.app_set_finalizing) or in a massive stage other than the one of its stages furthest from the
 -- head: such a stage starts near the head, where an application restores its indexes or finalizes before it
 -- processes blocks again (e.g. hivemind's MASSIVE_WITH_INDEXES), so hived does not pace the context meanwhile.
+-- last_active_at is when the application last called the API that moves the context (hafd.contexts.last_active_at):
+-- hived stops pacing a context for which neither it nor current_block_num changed for
+-- psql-massive-sync-pacing-stall-time, as one whose application is not running, whatever its stage.
 CREATE OR REPLACE FUNCTION hive.massive_sync_contexts()
     RETURNS TABLE( name TEXT, current_block_num INTEGER, max_lead_blocks INTEGER, head_block INTEGER, available_block INTEGER
-                 , stage TEXT, processing_blocks BOOLEAN )
+                 , stage TEXT, processing_blocks BOOLEAN, last_active_at TIMESTAMP )
     LANGUAGE plpgsql
     STABLE
 AS
@@ -875,6 +878,7 @@ BEGIN
               SELECT 1 FROM UNNEST( ctx.stages ) s
               WHERE s.min_head_block_distance > ((ctx.loop).current_stage).min_head_block_distance
           )
+        , ctx.last_active_at
     FROM hafd.contexts ctx
     CROSS JOIN ( SELECT COALESCE( MAX( consistent_block ), 0 ) AS head_block FROM hafd.hive_state ) hs
     CROSS JOIN LATERAL (

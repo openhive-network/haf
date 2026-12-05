@@ -247,8 +247,9 @@ indexation_state::indexation_state(
 }
 
 void
-indexation_state::on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add, uint32_t replay_target ) {
+indexation_state::on_pre_reindex( cached_data_t& cached_data, int last_block_num, uint32_t number_of_blocks_to_add, uint32_t replay_target, bool replay_ends_sync ) {
   _replay_target = replay_target;
+  _replay_ends_sync = replay_ends_sync;
   switch ( get_state() ) {
     case INDEXATION::P2P:
     case INDEXATION::LIVE:
@@ -276,6 +277,7 @@ indexation_state::on_post_reindex( cached_data_t& cached_data, uint32_t last_blo
     force_trigger_flush_with_all_data( cached_data, last_block_num );
     _trigger.reset();
     _dumper.reset();
+    _pacing.reset();
     _indexes_controler.enable_indexes();
     _indexes_controler.enable_constrains();
     return true;
@@ -367,6 +369,20 @@ indexation_state::expected_number_of_blocks_to_sync() const {
   return static_cast< uint32_t >( seconds_behind / 3 );
 }
 
+uint32_t
+indexation_state::massive_sync_end() const {
+  // the network head, estimated from the head block's time
+  const uint32_t network_head = _chain_db.head_block_num() + expected_number_of_blocks_to_sync();
+  return massive_sync_release::replay_sync_end( _replay_target, _replay_ends_sync, network_head );
+}
+
+std::shared_ptr< massive_sync_pacing >
+indexation_state::massive_sync_pacing_for_dumper() {
+  if ( !_pacing && _massive_sync_pacing.enabled )
+    _pacing = std::make_shared< massive_sync_pacing >( _db_url, theApp, _massive_sync_pacing, [this]{ return massive_sync_end(); } );
+  return _pacing;
+}
+
 void
 indexation_state::update_state(
     INDEXATION state
@@ -421,6 +437,9 @@ indexation_state::update_state(
       force_trigger_flush_with_all_data( cached_data, last_block_num );
       _trigger.reset();
       _dumper.reset();
+      // any replay before is over: from here the massive sync ends at the network head
+      _replay_target = 0;
+      _replay_ends_sync = false;
 
       set_state(state);
 
@@ -440,9 +459,7 @@ indexation_state::update_state(
           , _psql_pruning_tail_size
           , _insert_autovacuum
           , _massive_sync_vacuum
-          , _massive_sync_pacing
-          // the network head, estimated from the head block's time
-          , [this]{ return _chain_db.head_block_num() + expected_number_of_blocks_to_sync(); }
+          , massive_sync_pacing_for_dumper()
           , use_synchronous_mode
         );
       }
@@ -485,8 +502,7 @@ indexation_state::update_state(
           , _psql_pruning_tail_size
           , _insert_autovacuum
           , _massive_sync_vacuum
-          , _massive_sync_pacing
-          , [target = _replay_target]{ return target; }
+          , massive_sync_pacing_for_dumper()
           , use_synchronous_mode
         );
       }
@@ -508,6 +524,7 @@ indexation_state::update_state(
 
       _trigger.reset();
       _dumper.reset();
+      _pacing.reset();
 
       set_state(state);
 
