@@ -15,13 +15,19 @@
 #   src/hive_fork_manager/app_api.sql   src/hive_fork_manager/app_api_impl.sql
 #   src/hive_fork_manager/application_loop/loop.sql
 #
-# or to the suite's own files (.aidev/haf-system-select.sh, haf-system.sh,
-# run-haf-system.sh, haf-system-tests.txt, system_test_cases.py,
+# or to the suite's own files (.aidev/haf-system-select.sh, haf-system-change.sh,
+# haf-system.sh, run-haf-system.sh, haf-system-tests.txt, system_test_cases.py,
 # install-candidate-hfm.sh, runtime/Dockerfile.system) and the files that decide
-# how it gets its libhfm (fetch-candidate-libhfm.sh, run-checks.sh,
-# runtime/Dockerfile.source),
+# how it gets its libhfm and hived (prepare-haf-system.sh, fetch-candidate-libhfm.sh,
+# fetch-candidate-hived.sh, source-images.sh, run-checks.sh, runtime/Dockerfile.source),
 #
-# and then only the tests that change matches: each changed test module
+# or to what hived and its tools are compiled from (`hived_inputs` in
+# .aidev/haf-system-change.sh: C++ and CMake under src/, the top-level CMake,
+# cmake/, common_includes/, the hive submodule), which the suite then runs on a
+# hived built from the candidate: every test module, as CI's haf_system_tests runs
+# them, since any of them may see what a change to hived does to the database.
+#
+# Otherwise only the tests that change matches: each changed test module
 # (test_*.py directly in tests/integration/system/haf/) that still exists,
 # test_dump_load_instance_scripts.py for the dump/load scripts,
 # test_contexts_compaction.py for hived's hafd.contexts compactor
@@ -38,29 +44,22 @@
 # reason as its last line and exits 77, which AIDEV reports as the suite skipped.
 #
 # The change is AIDEV_CHANGED_FILES_FILE (one path per line, `D<TAB>path` for a
-# deleted one), else `git diff` from AIDEV_BASE_REF. When neither is available the
-# change is unknown and the core tests are selected.
+# deleted one), else `git diff` from AIDEV_BASE_REF (changed_files in
+# .aidev/haf-system-change.sh). When neither is available the change is unknown and
+# the core tests are selected.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+# shellcheck source=.aidev/haf-system-change.sh
+source .aidev/haf-system-change.sh
 
 tests_dir=tests/integration/system/haf
-trigger='^(hive$|src/hive_fork_manager/shared_lib/|tests/integration/system/haf/|tests/integration/haf-local-tools/|tests/integration/conftest\.py$|tests/integration/pytest\.ini$|src/hive_fork_manager/hived_api\.sql$|src/sql_serializer/|\.aidev/(haf-system-select\.sh|haf-system\.sh|run-haf-system\.sh|haf-system-tests\.txt|system_test_cases\.py|install-candidate-hfm\.sh|fetch-candidate-libhfm\.sh|run-checks\.sh|runtime/Dockerfile\.(system|source))$)'
+trigger='^(hive$|src/hive_fork_manager/shared_lib/|tests/integration/system/haf/|tests/integration/haf-local-tools/|tests/integration/conftest\.py$|tests/integration/pytest\.ini$|src/hive_fork_manager/hived_api\.sql$|src/sql_serializer/|\.aidev/(haf-system-select\.sh|haf-system-change\.sh|haf-system\.sh|run-haf-system\.sh|haf-system-tests\.txt|system_test_cases\.py|install-candidate-hfm\.sh|prepare-haf-system\.sh|fetch-candidate-(libhfm|hived)\.sh|source-images\.sh|run-checks\.sh|runtime/Dockerfile\.(system|source))$)'
 module="^$tests_dir/(test_[^/]*\\.py)\$"
 dump_load_scripts='^scripts/(dump_instance|load_instance|dump_load_common)\.sh$'
 contexts_compaction='^src/(sql_serializer/(contexts_compactor\.cpp|include/hive/plugins/sql_serializer/contexts_compactor\.hpp)|hive_fork_manager/(hived_api|app_api|app_api_impl|application_loop/loop)\.sql)$'
 
 core() {
     grep -vE '^[[:space:]]*(#|$)' .aidev/haf-system-tests.txt
-}
-
-changed_files() {
-    if [ -n "${AIDEV_CHANGED_FILES_FILE:-}" ] && [ -f "$AIDEV_CHANGED_FILES_FILE" ]; then
-        cat "$AIDEV_CHANGED_FILES_FILE"
-    elif [ -n "${AIDEV_BASE_REF:-}" ] && git rev-parse --verify -q "$AIDEV_BASE_REF^{commit}" > /dev/null 2>&1; then
-        git diff --no-renames --name-status "$AIDEV_BASE_REF" HEAD | awk -F'\t' '{print ($1 == "D" ? "D\t" $2 : $2)}'
-    else
-        return 1
-    fi
 }
 
 if ! changes="$(changed_files)"; then
@@ -71,6 +70,7 @@ fi
 
 selected=()
 wants_core=0
+wants_all=0
 while IFS= read -r line; do
     [ -n "$line" ] || continue
     path="${line#D$'\t'}"
@@ -79,6 +79,7 @@ while IFS= read -r line; do
         continue
     fi
     [[ "$path" =~ $contexts_compaction ]] && selected+=(test_contexts_compaction.py)
+    [[ "$path" =~ $hived_inputs ]] && wants_all=1
     [[ "$path" =~ $trigger ]] || continue
     if [ "$path" = "$line" ] && [[ "$path" =~ $module ]] && [ -f "$path" ]; then
         selected+=("${BASH_REMATCH[1]}")
@@ -87,11 +88,12 @@ while IFS= read -r line; do
     fi
 done <<< "$changes"
 
-if [ ${#selected[@]} -eq 0 ] && [ "$wants_core" -eq 0 ]; then
-    echo "skipped: the change touches none of tests/integration/system/haf/, tests/integration/haf-local-tools/, tests/integration/conftest.py, tests/integration/pytest.ini, src/hive_fork_manager/hived_api.sql, src/sql_serializer/, src/hive_fork_manager/shared_lib/, the hive submodule, scripts/{dump_instance,load_instance,dump_load_common}.sh, src/hive_fork_manager/{app_api,app_api_impl}.sql, src/hive_fork_manager/application_loop/loop.sql, the suite's own .aidev/ files ({haf-system-select,haf-system,run-haf-system,install-candidate-hfm,fetch-candidate-libhfm,run-checks}.sh, haf-system-tests.txt, system_test_cases.py, runtime/Dockerfile.{system,source})"
+if [ ${#selected[@]} -eq 0 ] && [ "$wants_core" -eq 0 ] && [ "$wants_all" -eq 0 ]; then
+    echo "skipped: the change touches none of tests/integration/system/haf/, tests/integration/haf-local-tools/, tests/integration/conftest.py, tests/integration/pytest.ini, src/hive_fork_manager/hived_api.sql, src/sql_serializer/, src/hive_fork_manager/shared_lib/, the hive submodule, scripts/{dump_instance,load_instance,dump_load_common}.sh, src/hive_fork_manager/{app_api,app_api_impl}.sql, src/hive_fork_manager/application_loop/loop.sql, hived's compiled inputs (C++ and CMake under src/, CMakeLists.txt, cmake/, common_includes/), the suite's own .aidev/ files ({haf-system-select,haf-system-change,haf-system,run-haf-system,install-candidate-hfm,prepare-haf-system,fetch-candidate-libhfm,fetch-candidate-hived,source-images,run-checks}.sh, haf-system-tests.txt, system_test_cases.py, runtime/Dockerfile.{system,source})"
     exit 77
 fi
 {
     printf '%s\n' "${selected[@]}"
     [ "$wants_core" -eq 0 ] || core
+    [ "$wants_all" -eq 0 ] || find "$tests_dir" -maxdepth 1 -name 'test_*.py' -printf '%f\n'
 } | grep -v '^$' | sort -u
