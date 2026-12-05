@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hive/plugins/sql_serializer/massive_sync_lead.hpp>
+#include <hive/plugins/sql_serializer/massive_sync_pacing_rule.hpp>
 #include <hive/plugins/sql_serializer/massive_sync_release.hpp>
 
 #include <fc/time.hpp>
@@ -47,6 +48,11 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * do, and the context may trail by more blocks. Blocks dumped before this hived process started are not counted;
  * a context still behind them is bounded by the blocks alone.
  *
+ * The pacing mode (pacing_rule) chooses what the lead is measured against and the maximum lead in force: in head mode
+ * as above; in spread mode the block of the fastest paced context, so a context the others have left behind holds HAF
+ * only once it trails the fastest by its maximum lead; in slack mode a context that keeps up with HAF's head may trail
+ * by slack_factor times its maximum lead. The density allowance applies in every mode, to the lead in force.
+ *
  * A context is not paced while it processes no blocks (hive.massive_sync_contexts().processing_blocks): while it is
  * finalizing, or in a massive stage after its first, which starts near the head, where applications restore their
  * indexes before they process blocks again. Pacing waiting for such a context would only hold HAF back.
@@ -80,6 +86,8 @@ public:
     // psql-massive-sync-pacing-release-distance: pacing ends once HAF's head is within this many blocks of the block
     // the massive sync ends at; 0 paces to the end
     uint32_t release_distance = 2'000'000;
+    // psql-massive-sync-pacing-mode and its parameters
+    pacing_rule::settings rule;
   };
 
   static constexpr int64_t LOW_WATERMARK_PERCENT = 75;
@@ -116,24 +124,32 @@ private:
     int64_t head = 0;
     // the last block the context may be given now: head, or the operation stage's hold
     int64_t available = 0;
-    // the operations in the blocks after current_block_num up to available; nullopt: not counted
+    // what the lead is measured against and the maximum lead in force, by the pacing mode
+    pacing_rule::bound bound;
+    // the operations in the blocks after current_block_num up to bound.reference; nullopt: not counted
     std::optional< int64_t > lead_operations;
-    // how many blocks up to available hold max_lead.operations; nullopt: not counted, or blocks only
+    // how many blocks up to bound.reference hold bound.max_lead.operations; nullopt: not counted, or blocks only
     std::optional< int64_t > operations_lead_blocks;
 
     bool registered() const { return max_lead.blocks > 0; }
     bool paced() const { return registered() && processing_blocks; }
     int64_t lag() const { return head - current_block_num; }
-    int64_t lead() const { return available - current_block_num; }
-    bool exceeds( int64_t percent ) const { return max_lead.exceeded_by( lead(), lead_operations, percent ); }
+    int64_t lead() const { return bound.reference - current_block_num; }
+    bool exceeds( int64_t percent ) const { return bound.max_lead.exceeded_by( lead(), lead_operations, percent ); }
+    pacing_rule::position position() const { return { name, current_block_num, head, available }; }
     /// e.g. "1234 blocks and 56789 operations"
     std::string describe_lead() const;
-    /// e.g. "1000 blocks or 20000 operations (effective 6000 blocks)": the blocks the operations allow, when counted
+    /// e.g. "1000 blocks or 20000 operations (effective 6000 blocks)": the maximum lead in force, with the blocks the
+    /// operations allow, when counted, and ", slack cap" when it is a slack cap
     std::string describe_max_lead() const;
+    /// e.g. "block 5000, the last it may be given", or "block 4000, where the fastest paced context hivemind is"
+    std::string describe_reference() const;
     /// e.g. "stage MASSIVE_WITH_INDEXES", or "no stage yet"
     std::string describe_stage() const;
   };
 
+  /// e.g. "pacing mode spread (...)"
+  std::string describe_mode() const;
   bool read_lags( std::vector< context_lag >& lags );
   /// The lagging contexts that hold dumping back now; updates which contexts hold it and which are ignored.
   std::vector< context_lag > holding_contexts( const std::vector< context_lag >& lags, fc::time_point now );
@@ -145,6 +161,7 @@ private:
   const settings _settings;
 
   dumped_operation_counts _dumped_operations;
+  pacing_rule _rule;
 
   const massive_sync_release _release;
   bool _released = false;
