@@ -14,6 +14,11 @@ SELECT pg_catalog.pg_extension_config_dump('hafd.custom_json_types', '');
 -- the update and adds it to the extension; registering it for pg_dump has to be done in the extension script.
 SELECT pg_catalog.pg_extension_config_dump('hafd.custom_json_type_index_requests', '');
 
+-- The update script generator, given --partition-account-operations, replaces a plain hafd.account_operations by a
+-- partitioned table before the update (hive_update.partition_account_operations) and adds it to the extension. Registering
+-- it again does nothing to a table registered already.
+SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations', '');
+
 DO $$
 BEGIN
     IF NOT EXISTS (
