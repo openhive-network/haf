@@ -218,8 +218,15 @@ the candidate. A change touching hived's compiled inputs (`hived_inputs` in
 `.aidev/haf-system-change.sh`: C++ and CMake under `src/`, the top-level
 `CMakeLists.txt`, `cmake/`, `common_includes/`, the `hive` submodule) runs every system
 test on the testnet `hived`, `cli_wallet`, `get_dev_key`, `compress_block_log`,
-`block_log_util` and `op_body_filter` built from the candidate; any other change runs
-them on the suite image's pinned ones, and nothing is built for the suite.
+`block_log_util` and `op_body_filter` built from the candidate. Any other change runs
+the tests it selects on them too when they are here and the tree's hived inputs
+differ from those of `pinned_hived_commit` (`.aidev/haf-system-change.sh`), the
+commit the suite image's pinned hived was built from: once the base moves past the
+pin, the tree's SQL may expect what only its own hived does (#620: on the SQL after #595's partitioned
+`hafd.account_operations`, which b89b0e74's hived predates, `test_contexts_compaction`'s
+application processed no block on the pinned hived, and passed on the candidate's).
+Without such a build (a runtime image CI built has none) it runs the pinned ones, and
+the `haf-system/hived-pinned` case says that they are older than the tree's.
 
 They are built once per source commit, by the image AIDEV already builds from the
 tree (`runtime/Dockerfile.source`, *The test runtime image*), in the testnet build tree
@@ -229,7 +236,7 @@ its testnet libhfm comes from, and kept in `/home/hived/aidev/testnet-hived/bin/
 `*.md`, which aidev's `source_image.exclude` leaves out, so a tree reusing a source
 commit's image has its hash). They reach the suite as the libhfm does, in
 `test-results/testnet-hived/`: `run-checks.sh` copies them in the `full` slot's
-`hfm_functional` suite, unless the change touches none of hived's inputs; otherwise
+`hfm_functional` suite, unless the pinned hived is the tree's own; otherwise
 `.aidev/fetch-candidate-hived.sh`, the other half of the suite's `prepare` step,
 copies them on the host out of the closest local `aidev-runtime/haf-source` image of
 HEAD or an ancestor whose hash is the tree's, without pulling. A change to hived's
@@ -237,8 +244,9 @@ inputs with no such build fails that step, naming what it tried, so the suite do
 run (a `prepare_failure` no-verdict) rather than test the change on a hived that is
 not its own. `run-haf-system.sh` checks the hash again inside the suite: a missing or
 foreign build there is the failing case `haf-system/hived-candidate`, and no test runs.
-An unknown change (no changed-files list or base ref) runs the candidate's build when
-it is there and matches, else the pinned hived.
+When that cannot be told (no changed-files list or base ref, or no history of
+`pinned_hived_commit`), the suite likewise runs the candidate's build when it is there
+and matches, else the pinned hived.
 
 Which hived ran is in every report: a passing `haf-system/hived-candidate` (the image
 and commit it came from, and its sources hash) or `haf-system/hived-pinned` (the suite
@@ -250,8 +258,10 @@ suite's `image:` is a digest pin a candidate cannot move in its own gate — but
 already builds `Dockerfile.source` once per source commit (under its 3600 s build
 bound, reused by every suite and attempt of that commit), and the suite already takes
 the candidate's testnet libhfm from it. Building hived there keeps one build per
-candidate; selecting on the change keeps test-only and docs-only candidates on the
-pinned image, as before. The cost is that every source-commit build also compiles the
+candidate; a test-only or docs-only candidate leaves the pinned hived for its own
+when the pinned one is older than the tree and a build is here, as a hived older than
+the tree's SQL fails tests the candidate did not break (#620), and is not held back
+when there is none. The cost is that every source-commit build also compiles the
 testnet hived, which a compiler-cache mount (sccache or ccache, whichever the toolchain
 has) keeps to the changed files on a host that built an earlier commit.
 
@@ -282,8 +292,9 @@ af18c3a1's #433 clean-exit fix, #468 lite-mode fix, #482 hafd.contexts compactor
 `tests/integration/haf-local-tools`' locked dependencies (`poetry install --no-root`).
 AIDEV runs a suite container with no network, so nothing is installed at run time,
 unlike CI's `run_haf_system_tests.sh`; `haf_local_tools` itself is imported from the
-candidate's tree. Its hived and tools run for every change but one to hived's
-compiled inputs, which runs the candidate's (*The candidate's hived*); libhfm is the
+candidate's tree. Its hived and tools run while hived's compiled inputs are those of
+`pinned_hived_commit`, or no build of the candidate's is here; otherwise the
+candidate's run (*The candidate's hived*); libhfm is the
 candidate's when it reaches the suite (*The candidate's libhfm*). Re-pin the image when
 its hived should follow develop (test-only changes keep running it), and rebuild it
 **in the same commit** as any change to haf-local-tools' `pyproject.toml` or
@@ -291,7 +302,8 @@ its hived should follow develop (test-only changes keep running it), and rebuild
 
 ```bash
 .aidev/runtime/build.sh --system --push   # registry digest if aidev-<input hash> exists, else build + push
-# put the printed repo@sha256:<digest> into project.yaml's haf_system `image:`
+# put the printed repo@sha256:<digest> into project.yaml's haf_system `image:`, and the
+# haf_revision of its `hived --version` into pinned_hived_commit in haf-system-change.sh
 ```
 
 To run it by hand (all the core tests; mount a changed-files list at

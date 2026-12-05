@@ -174,14 +174,15 @@ if [ -f "$testnet_libhfm/libhfm.so" ]; then
         && cp "$testnet_libhfm/libhfm.so" "$testnet_libhfm/shared_lib.sha256" test-results/testnet-libhfm/ \
         || echo "could not hand the candidate's testnet libhfm to the haf_system suite: it will run the image's own" >&2
 fi
-# Its testnet hived and tools too, in the `full` slot (the only one running haf_system), unless the change
-# touches none of their compiled inputs, when haf_system runs its image's own (.aidev/haf-system-change.sh).
+# Its testnet hived and tools too, in the `full` slot (the only one running haf_system), unless the pinned
+# hived of haf_system's image is the tree's own, which it then runs (candidate_hived_needed in
+# .aidev/haf-system-change.sh).
 testnet_hived=/home/hived/aidev/testnet-hived
 if [ "$suite" = full ] && [ -x "$testnet_hived/bin/hived" ]; then
     # shellcheck source=.aidev/haf-system-change.sh
     source .aidev/haf-system-change.sh
-    change=0; hived_change || change=$?
-    if [ "$change" -ne 1 ]; then
+    needed=0; candidate_hived_needed || needed=$?
+    if [ "$needed" -ne 1 ]; then
         rm -rf test-results/testnet-hived
         mkdir -p test-results/testnet-hived \
             && cp -r "$testnet_hived/bin" "$testnet_hived/sources.sha256" test-results/testnet-hived/ \

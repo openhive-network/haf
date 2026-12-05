@@ -225,9 +225,17 @@ def test_contexts_compaction(
 
     assert not app_thread.is_alive(), "the application loop did not stop"
     assert not app_errors, f"the application loop failed: {app_errors}"
-    current_block = session.execute(
-        text(
-            "SELECT current_block_num FROM hafd.contexts WHERE name = 'compaction_app'"
+    app_context = (
+        session.execute(
+            text(
+                "SELECT current_block_num, (loop).current_stage.name AS stage, hive.is_instance_ready() AS instance_ready, "
+                "( SELECT consistent_block FROM hafd.hive_state ) AS consistent_block "
+                "FROM hafd.contexts WHERE name = 'compaction_app'"
+            )
         )
-    ).scalar_one()
-    assert current_block > 0, "the application processed no block"
+        .mappings()
+        .one()
+    )
+    assert app_context["current_block_num"] > 0, (
+        f"the application processed no block: {dict(app_context)}"
+    )

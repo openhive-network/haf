@@ -8,6 +8,11 @@
 # shellcheck disable=SC2034
 hived_inputs='^(hive$|hive/|CMakeLists\.txt$|cmake/|common_includes/|src/(.*/)?CMakeLists\.txt$|src/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|cmake)$)'
 
+# The commit the haf_system suite image's pinned hived was built from (the
+# haf_revision its `hived --version` reports). Move it with the image's pin in
+# .aidev/project.yaml.
+pinned_hived_commit=b89b0e74ae15345b40f8d2a4ae20e87563d3f5da
+
 # Prints the change, one path per line (`D<TAB>path` for a deleted one): the
 # AIDEV_CHANGED_FILES_FILE list, else `git diff` from AIDEV_BASE_REF. Fails when
 # neither is available.
@@ -30,6 +35,45 @@ hived_change() {
         [[ "${line#D$'\t'}" =~ $hived_inputs ]] && return 0
     done <<< "$changes"
     return 1
+}
+
+# Exit 0 when hived's compiled inputs at HEAD differ from those of
+# pinned_hived_commit, so the pinned hived is not this tree's: the tree's SQL may
+# expect what only a newer hived does (#620: the SQL of #595 left a pinned hived
+# from before it unable to rebuild hafd.account_operations' indexes). 1 when they
+# are the same, 2 when git cannot tell (no history of that commit here).
+pinned_hived_stale() {
+    local changes line
+    changes="$(git diff --no-renames --name-only "$pinned_hived_commit" HEAD 2>/dev/null)" || return 2
+    while IFS= read -r line; do
+        [[ "$line" =~ $hived_inputs ]] && return 0
+    done <<< "$changes"
+    return 1
+}
+
+# Exit 0 when the system tests must drive a testnet hived built from this tree:
+# the change touches hived's compiled inputs (hived_change). 1 when the pinned
+# hived is the tree's own. 2 when one built from the tree is preferred, and the
+# pinned one runs only when none is here: the tree's hived inputs differ from the
+# pinned hived's (pinned_hived_stale), whose run may then fail tests the change did
+# not break, or neither can be told. Sets candidate_hived_reason to why.
+candidate_hived_needed() {
+    local change=0 stale=0
+    hived_change || change=$?
+    if [ "$change" -eq 0 ]; then
+        candidate_hived_reason="the change touches hived's compiled inputs"
+        return 0
+    fi
+    pinned_hived_stale || stale=$?
+    if [ "$stale" -eq 0 ]; then
+        candidate_hived_reason="this tree's hived compiled inputs differ from those of the pinned hived's commit ${pinned_hived_commit:0:8}"
+    elif [ "$change" -eq 1 ] && [ "$stale" -eq 1 ]; then
+        candidate_hived_reason="the change touches none of hived's compiled inputs, and the tree's are those of the pinned hived's commit ${pinned_hived_commit:0:8}"
+        return 1
+    else
+        candidate_hived_reason="the change is unknown or git cannot compare the tree's hived compiled inputs with the pinned hived's commit ${pinned_hived_commit:0:8}"
+    fi
+    return 2
 }
 
 # The hash .aidev/runtime/Dockerfile.source takes of the sources it builds the

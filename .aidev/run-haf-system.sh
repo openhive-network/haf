@@ -13,12 +13,12 @@
 # haf_system_tests does. The entrypoint needs the image's sudo-capable `hived`
 # user (uid 1000).
 #
-# The tests drive the image's pinned testnet hived and tools, unless the change
-# touches hived's compiled inputs (.aidev/haf-system-change.sh): then they drive
-# the ones built from the candidate, handed over in test-results/testnet-hived/
-# (.aidev/README.md, The candidate's hived), and when those are missing or built
-# from other sources no test runs. An unknown change runs the candidate's when they
-# are there and were built from this tree, else the pinned ones. Which hived ran is
+# The tests drive the testnet hived and tools built from the candidate, handed over
+# in test-results/testnet-hived/ (.aidev/README.md, The candidate's hived), unless
+# the image's pinned ones were built from the tree's hived inputs
+# (candidate_hived_needed in .aidev/haf-system-change.sh). When the change touches
+# those inputs and the candidate's are missing or built from other sources, no test
+# runs; otherwise the pinned ones run instead. Which hived ran is
 # a case of its own, haf-system/hived-candidate or haf-system/hived-pinned, whose
 # message names it (the candidate's: the image it came from and the commit, and its
 # sources hash; the pinned: the suite image and hived's version), and is written to
@@ -80,8 +80,8 @@ echo "== selected: $(tr '\n' ' ' < "$selection")" >&2
 source .aidev/haf-system-change.sh
 candidate_hived="$PWD/test-results/testnet-hived"
 hived_dir=""
-change=0; hived_change || change=$?
-if [ -x "$candidate_hived/bin/hived" ] && [ "$change" -ne 1 ]; then
+needed=0; candidate_hived_needed || needed=$?
+if [ -x "$candidate_hived/bin/hived" ] && [ "$needed" -ne 1 ]; then
     sources="$(hived_sources_hash)"
     if [ "$sources" = "$(cat "$candidate_hived/sources.sha256" 2>/dev/null)" ]; then
         hived_dir="$candidate_hived"
@@ -92,8 +92,8 @@ fi
 if [ -n "$hived_dir" ]; then
     hived="the candidate's testnet hived, built from this tree's sources ($sources) by $(cat "$hived_dir/origin" 2>/dev/null || echo 'an unnamed image')"
     printf 'case\thaf-system/hived-candidate\tpass\t0\t%s\n' "$hived" >> "$cases"
-elif [ "$change" -eq 0 ]; then
-    hived="the change touches hived's compiled inputs, but no testnet hived built from them is in $candidate_hived${mismatch:+ ($mismatch)}: the source image of this tree (.aidev/runtime/Dockerfile.source) builds it, and the full slot's hfm_functional suite or this suite's prepare step (.aidev/prepare-haf-system.sh) hands it over"
+elif [ "$needed" -eq 0 ]; then
+    hived="$candidate_hived_reason, but no testnet hived built from them is in $candidate_hived${mismatch:+ ($mismatch)}: the source image of this tree (.aidev/runtime/Dockerfile.source) builds it, and the full slot's hfm_functional suite or this suite's prepare step (.aidev/prepare-haf-system.sh) hands it over"
     echo "$hived" > "$out/hived"
     printf 'case\thaf-system/hived-candidate\tfail\t0\t%s\t%s\n' "$hived" "$out/hived" >> "$cases"
     report
@@ -101,8 +101,8 @@ elif [ "$change" -eq 0 ]; then
     exit 1
 else
     version="$(timeout 60 /home/hived/bin/hived --version 2>/dev/null | tr -s '[:space:]' ' ')"
-    reason="the change touches none of hived's compiled inputs"
-    [ "$change" -eq 1 ] || reason="the change is unknown and no testnet hived built from this tree is in $candidate_hived${mismatch:+ ($mismatch)}"
+    reason="$candidate_hived_reason"
+    [ "$needed" -eq 1 ] || reason="$reason, and no testnet hived built from this tree is in $candidate_hived${mismatch:+ ($mismatch)}"
     hived="the pinned testnet hived of the suite image ${AIDEV_SUITE_RUNTIME_IMAGE:-(the image: of haf_system in .aidev/project.yaml)}, ${version:-version unknown}: $reason"
     printf 'case\thaf-system/hived-pinned\tpass\t0\t%s\n' "$hived" >> "$cases"
 fi
