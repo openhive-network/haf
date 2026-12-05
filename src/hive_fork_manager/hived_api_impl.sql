@@ -1315,9 +1315,10 @@ LANGUAGE sql IMMUTABLE
 -- hive.index_restore_helpers, for every table, when it is set; otherwise, for hafd.account_operations,
 -- whose reorder is the longest restore, one for every 4 threads beyond the first 4, at most 15, since each
 -- session stages and sorts on one core and the reorder's steps are spread over every session; for
--- hafd.operations, whose index builds take as long as that reorder when run one after another, one for
--- every 8 threads beyond the first 16, at most 2; and none for the other tables, whose few index builds
--- run alongside those two.
+-- hafd.operations, whose index builds take longer than that reorder when run one after another, one for
+-- every 8 threads beyond the first 8, at most 3, so that it runs as many builds beside the reorder as
+-- hive.index_builds_beside_account_operations_reorder lets it; and none for the other tables, whose few
+-- index builds run alongside those two.
 -- The budget the tables share while their restores run at once: every build takes up to
 -- maintenance_work_mem, split among its parallel workers, and asks for max_parallel_maintenance_workers
 -- of them out of max_parallel_workers (and max_worker_processes). On a 32-thread host with 4 workers per
@@ -1344,7 +1345,7 @@ BEGIN
     RETURN LEAST( 15, GREATEST( 0, _cores / 4 - 1 ) );
   END IF;
   IF _table_name = 'hafd.operations' THEN
-    RETURN LEAST( 2, GREATEST( 0, _cores / 8 - 2 )
+    RETURN LEAST( 3, GREATEST( 0, _cores / 8 - 1 )
                 , GREATEST( 0, current_setting( 'max_parallel_workers' )::INTEGER
                                / GREATEST( 1, current_setting( 'max_parallel_maintenance_workers' )::INTEGER ) - 2 ) );
   END IF;
@@ -1424,13 +1425,16 @@ $function$
 LANGUAGE sql STABLE
 ;
 
--- How many index builds of a table other than hafd.account_operations hive.restore_next_index runs at once,
--- across the table's restore and its helpers, while hive.is_account_operations_reorder_running: the custom
--- setting hive.index_builds_beside_account_operations_reorder, 1 when unset; 0 holds the builds back until
--- hive_account_operations_uq1 is built. The builds share the host's I/O and memory with the reorder, which
--- bounds the post-replay restore: three hafd.operations builds beside it made its sort a quarter slower.
+-- How many index builds of the table, other than hafd.account_operations, hive.restore_next_index runs at
+-- once, across the table's restore and its helpers, while hive.is_account_operations_reorder_running: the
+-- custom setting hive.index_builds_beside_account_operations_reorder, for every table, when it is set; 0 holds
+-- the builds back until hive_account_operations_uq1 is built. Otherwise 3 for hafd.operations and 1 for the
+-- other tables. The builds share the host's I/O and memory with the reorder: three hafd.operations builds
+-- beside it made its sort a quarter slower. But hafd.operations' builds, one at a time, outlast the reorder
+-- by far, which made them the bound of the post-replay restore; three at once, the costliest first
+-- (hive.index_restore_order), also share their scans of the table (synchronize_seqscans).
 -- Their sessions read the setting, so it is set for the database or role, not for hived's session.
-CREATE OR REPLACE FUNCTION hive.index_builds_beside_account_operations_reorder()
+CREATE OR REPLACE FUNCTION hive.index_builds_beside_account_operations_reorder( in _table_name TEXT )
 RETURNS INTEGER
 AS
 $function$
@@ -1438,7 +1442,7 @@ DECLARE
   __setting TEXT := NULLIF( current_setting( 'hive.index_builds_beside_account_operations_reorder', TRUE ), '' );
 BEGIN
   IF __setting IS NULL THEN
-    RETURN 1;
+    RETURN CASE WHEN _table_name = 'hafd.operations' THEN 3 ELSE 1 END;
   END IF;
   IF __setting !~ '^[0-9]{1,4}$' THEN
     RAISE EXCEPTION 'hive.index_builds_beside_account_operations_reorder must be a number of index builds, not ''%''', __setting;
@@ -1488,7 +1492,7 @@ BEGIN
   IF _table_name = 'hafd.account_operations' OR NOT hive.is_account_operations_reorder_running() THEN
     RETURN TRUE;
   END IF;
-  FOR __slot IN 1 .. hive.index_builds_beside_account_operations_reorder() LOOP
+  FOR __slot IN 1 .. hive.index_builds_beside_account_operations_reorder( _table_name ) LOOP
     IF pg_try_advisory_xact_lock( hashtextextended( format( 'hive.claim_index_build_slot %s %s', _table_name, __slot ), 0 ) ) THEN
       RETURN TRUE;
     END IF;
@@ -1561,19 +1565,37 @@ $function$
 LANGUAGE sql IMMUTABLE
 ;
 
--- The order in which hive.restore_next_index claims a table's plain indexes, lowest first: an estimate of
--- how long each takes to build, longest first, so that, with helpers, the longest build starts at once
+-- The predicate of a partial index's definition, NULL for an index of every row.
+CREATE OR REPLACE FUNCTION hive.index_restore_predicate( in _command TEXT )
+RETURNS TEXT
+AS
+$function$
+  SELECT substring( _command FROM '\sWHERE\s(.*)$' );
+$function$
+LANGUAGE sql IMMUTABLE
+;
+
+-- The order in which hive.restore_next_index claims the plain indexes of the table, lowest first: an estimate
+-- of how long each takes to build, longest first, so that, with helpers, the longest builds start at once
 -- and the short ones fill in at the end. The build time is not known before the build, so: an index whose
 -- key or predicate reads the operation body, which each row has to be decoded for, first; then an index
 -- of every row of the table; then a partial index, which sorts only the rows its predicate selects
--- (hive.index_restore_class); within each, a longer definition, i.e. a wider key or a more complex predicate, first.
-CREATE OR REPLACE FUNCTION hive.index_restore_order( in _command TEXT )
-RETURNS INTEGER
+-- (hive.index_restore_class). Within each, the indexes of one predicate (hive.index_restore_predicate) come
+-- one after another, so that they are built at once, and their scans of the table are shared: those of the
+-- predicate with the longest definition, i.e. a wider key, first; within those, a longer definition first.
+CREATE OR REPLACE FUNCTION hive.index_restore_order( in _table_name TEXT, in _command TEXT )
+RETURNS INTEGER[]
 AS
 $function$
-  SELECT hive.index_restore_class( _command ) * 1000000 - length( _command );
+  SELECT ARRAY[ hive.index_restore_class( _command )
+              , -GREATEST( length( _command ),
+                           ( SELECT max( length( ic.command ) ) FROM hafd.indexes_constraints ic
+                             WHERE ic.table_name = _table_name AND ic.is_index AND NOT ic.is_constraint AND NOT ic.is_foreign_key
+                               AND hive.index_restore_class( ic.command ) = hive.index_restore_class( _command )
+                               AND hive.index_restore_predicate( ic.command ) IS NOT DISTINCT FROM hive.index_restore_predicate( _command ) ) )
+              , -length( _command ) ];
 $function$
-LANGUAGE sql IMMUTABLE
+LANGUAGE sql STABLE
 ;
 
 -- Claims a 'missing' index or PK/UNIQUE constraint of the table that no session is building and builds
@@ -1627,7 +1649,7 @@ BEGIN
                       WHERE table_name = _table_name AND is_foreign_key = FALSE AND status = 'missing' AND is_constraint
                         AND NOT ( table_name = 'hafd.account_operations' AND index_constraint_name = 'hive_account_operations_uq1'
                                   AND hive.is_account_operations_cluster_index_building() ) )
-    ORDER BY hive.index_restore_order( ic.command ), ic.index_constraint_name
+    ORDER BY hive.index_restore_order( ic.table_name, ic.command ), ic.index_constraint_name
     LIMIT 1
     FOR UPDATE OF ic SKIP LOCKED;
   END IF;
@@ -1705,6 +1727,10 @@ DECLARE
 BEGIN
   PERFORM pg_advisory_lock( __lock_key );
   PERFORM hive.reset_interrupted_index_restores( _table_name );
+  RAISE NOTICE 'Index build order of %: %', _table_name, COALESCE( (
+    SELECT string_agg( index_constraint_name, ', ' ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name )
+    FROM hafd.indexes_constraints
+    WHERE table_name = _table_name AND is_index AND NOT is_constraint AND NOT is_foreign_key AND status = 'missing' ), 'none' );
   COMMIT;
 
   IF _table_name = 'hafd.account_operations' THEN
