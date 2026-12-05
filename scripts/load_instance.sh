@@ -52,7 +52,12 @@ load_database(){
 
   pg_restore            --section=pre-data  --disable-triggers                     "${db_parameters[@]}" ${POSTGRES_BACKUP_DIR}
   pg_restore -j ${JOBS} --section=data      --disable-triggers                     "${db_parameters[@]}" ${POSTGRES_BACKUP_DIR}
-  pg_restore            --section=post-data --disable-triggers --clean --if-exists "${db_parameters[@]}" ${POSTGRES_BACKUP_DIR}
+  # without the indexes of hafd.account_operations' partitions, which attaching them built (haf_restore_list.sh)
+  local restore_list
+  restore_list=$(mktemp)
+  "${SCRIPTPATH}"/haf_restore_list.sh ${POSTGRES_BACKUP_DIR} > "${restore_list}"
+  pg_restore            --section=post-data --disable-triggers --clean --if-exists -L "${restore_list}" "${db_parameters[@]}" ${POSTGRES_BACKUP_DIR}
+  rm -f "${restore_list}"
 
 }
 

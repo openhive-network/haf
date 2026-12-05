@@ -81,7 +81,15 @@ def test_replay_freezes_irreversible_tables(haf_node: HafNode) -> None:
             "WHERE relnamespace = 'hafd'::regnamespace AND opt LIKE 'autovacuum_vacuum_insert_scale_factor=%'"
         )
     )
-    for table in ["account_operations", "blocks", "operations", "transactions"]:
+    # hafd.account_operations is partitioned: each partition carries the storage options, those the reorder attached too
+    account_operations_partitions = [
+        name
+        for (name,) in haf_node.query_all(
+            "SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'hafd.account_operations'::regclass"
+        )
+    ]
+    assert len(account_operations_partitions) > 1, "the replay's reorder attached no partition"
+    for table in [p.removeprefix("hafd.") for p in account_operations_partitions] + ["blocks", "operations", "transactions"]:
         assert (
             scale_factors.get(table) == "autovacuum_vacuum_insert_scale_factor=0.005"
         ), scale_factors

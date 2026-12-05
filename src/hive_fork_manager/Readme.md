@@ -592,6 +592,13 @@ own, e.g. `CLUSTER hafd.account_operations_p12;`, which uses the partition's clu
 partition, so the others stay readable. `CLUSTER` on the table itself processes the partitions one after
 another.
 
+The partitions the reorder attached are no part of the extension, so `pg_dump` dumps them as tables attached to
+`hafd.account_operations`, with their indexes. On restore, the table and its indexes come with the extension, and
+attaching a partition already builds and attaches an index of each of the table's indexes on it, which the
+dumped partition indexes would conflict with: restore with the table of contents `scripts/haf_restore_list.sh` prints
+(`pg_restore -L`), which leaves them out, as `scripts/load_instance.sh` does. The partitions' indexes are then named
+by PostgreSQL, until the next massive sync rebuilds them.
+
 A database created before this version keeps its plain table, whose reorder copies the sorted ranges back as
 described above. The update leaves the table as it is: its schema verifies against a partitioned one, as the
 partitions are not compared. The partitioned layout comes with a database created anew, filled by a replay.

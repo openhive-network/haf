@@ -47,7 +47,7 @@ def pg_restore_from_toc(target_url: URL, tmp_path: Path) -> None:
     original_toc = tmp_path / 'original.toc'
     stripped_toc = tmp_path / 'stripped.toc'
 
-    shell(f"pg_restore --clean --if-exists --exit-on-error -l {dump_file_path} > {original_toc}")
+    shell(f"{restore_list_script()} --clean --if-exists --exit-on-error {dump_file_path} > {original_toc}")
 
     shell(
         fr"grep -v '[0-9]\+; [0-9]\+ [0-9]\+ SCHEMA - hive'  {original_toc}"
@@ -63,7 +63,14 @@ def pg_restore_from_dump_file_only(target_url: URL, tmp_path: Path) -> None:
     dump_file_path = tmp_path / DUMP_FILENAME
     shell(f"pg_restore      --section=pre-data  --disable-triggers --clean --if-exists -d {target_url} {dump_file_path}")
     shell(f"pg_restore -j 3 --section=data      --disable-triggers --clean --if-exists -d {target_url} {dump_file_path}")
-    shell(f"pg_restore      --section=post-data --disable-triggers --clean --if-exists -d {target_url} {dump_file_path}")
+    restore_list = tmp_path / 'restore.toc'
+    shell(f"{restore_list_script()} {dump_file_path} > {restore_list}")
+    shell(f"pg_restore      --section=post-data --disable-triggers --clean --if-exists -L {restore_list} -d {target_url} {dump_file_path}")
+
+
+def restore_list_script() -> Path:
+    """The dump's table of contents without the indexes of hafd.account_operations' partitions, which their attach builds."""
+    return Path(os.environ["SETUP_SCRIPTS_PATH"]) / "haf_restore_list.sh"
 
 
 @pytest.mark.parametrize("pg_restore", [pg_restore_from_toc, pg_restore_from_dump_file_only])
