@@ -154,7 +154,8 @@ LANGUAGE sql STABLE
 -- is written, in (account_id, account_op_seq_no) order, into a new table with a CHECK constraint of its bounds and
 -- gets the partition's indexes (hive.account_operations_partition_index_commands) before it replaces the partition, so
 -- that each attach is a catalog change, as in hive.attach_account_operations_ranges. ATTACH PARTITION would check the
--- table's foreign keys by scanning each part, so they are dropped for the swap and added again NOT VALID.
+-- table's foreign keys by scanning each part, so they are dropped for the swap and added again NOT VALID, on a server
+-- that keeps them (hive.account_operations_keeps_foreign_keys): below PostgreSQL 18 they are not added again.
 -- The table is locked in SHARE mode from the start, so its writes, hived's among them, wait for the whole split, while
 -- its reads go on until the swap at the end, which locks it ACCESS EXCLUSIVE.
 CREATE OR REPLACE FUNCTION hive.split_account_operations_partition( _partition REGCLASS, _parts INTEGER )
@@ -292,9 +293,14 @@ BEGIN
     -- each part was created and filled by this transaction, so its count of inserted rows is its rows
     PERFORM hive.record_account_operations_partition_order( format( 'hafd.%I', __tables[ __part ] )::REGCLASS, __rows[ __part ], __rows[ __part ] );
   END LOOP;
-  FOR __part IN 1 .. cardinality( __fk_names ) LOOP
-    EXECUTE format( 'ALTER TABLE hafd.account_operations ADD CONSTRAINT %I %s', __fk_names[ __part ], __fk_definitions[ __part ] );
-  END LOOP;
+  IF hive.account_operations_keeps_foreign_keys() THEN
+    FOR __part IN 1 .. cardinality( __fk_names ) LOOP
+      EXECUTE format( 'ALTER TABLE hafd.account_operations ADD CONSTRAINT %I %s', __fk_names[ __part ], __fk_definitions[ __part ] );
+    END LOOP;
+  ELSIF cardinality( __fk_names ) > 0 THEN
+    RAISE WARNING 'Not adding the foreign keys % of hafd.account_operations again: PostgreSQL % takes no NOT VALID foreign key on a partitioned table'
+      , array_to_string( __fk_names, ', ' ), current_setting( 'server_version' );
+  END IF;
 
   RAISE NOTICE 'Split partition % of hafd.account_operations into % partitions of % rows in % seconds'
     , __name, cardinality( __tables ), array_to_string( __rows, ', ' ), EXTRACT( EPOCH FROM clock_timestamp() - __start_time );

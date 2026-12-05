@@ -203,6 +203,7 @@ GRANT EXECUTE ON FUNCTION
     , hive.account_operations_reorder_space_suffices()
     , hive.drop_account_operations_reorder_tables()
     , hive.is_account_operations_partitioned()
+    , hive.account_operations_keeps_foreign_keys( _server_version_num INTEGER )
     , hive.account_operations_leaves()
     , hive.account_operations_pages()
     , hive.account_operations_partition_index_name( _partition REGCLASS, _index_constraint_name TEXT )

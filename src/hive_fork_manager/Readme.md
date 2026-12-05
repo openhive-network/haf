@@ -557,6 +557,16 @@ active accounts' ranges and those of new accounts, which go to the last partitio
 The default partition holds the rows until the first reorder and stays empty after it. A partition that grows
 too large in between can be split (see below).
 
+Below PostgreSQL 18 the partitioned table has no foreign keys (`hive_account_operations_fk_1`, `_2` and `_3`), as
+PostgreSQL 17 takes no `NOT VALID` foreign key on a partitioned table, and a validated one would be checked by a scan
+of the whole table each time it is added again, after each massive sync and each partition swap. On 18 they are
+`NOT VALID`, so they check only new rows, which `hived`, the table's only writer, inserts. On 17, then, the install
+does not add them, `hive.restore_foreign_keys( 'hafd.account_operations' )` deletes their saved commands instead of
+running them, a split does not add again the foreign keys it drops, and the update that partitions a plain table drops
+them. A plain table, of a database created before, keeps them on 17 too.
+`hive.account_operations_keeps_foreign_keys( server_version_num )` tells whether the table keeps them on a server of
+that version, the current one by default. Without them, a reorder after a massive sync attaches its ranges, as on 18.
+
 With `hive.account_operations_copyback = 'copy'`, the setting `hived` uses, `hive.proc_restore_indexes` returns
 once the heap is copied into the ranges (`hive.account_operations_copyback_state()` is then `copying`), and
 `hived` sorts the ranges itself, on as many pairs of connections at once as the restore has sessions (its own
@@ -671,6 +681,7 @@ renamed `hafd.account_operations_default`, becomes the default partition of a ne
 as a new database's default partition holds the rows until the first reorder. Its indexes and constraints are renamed as
 a partition's (e.g. `hive_account_operations_uq1_default`) and created under their names on the new table before the
 attach, its foreign keys too, so that the attach attaches them instead of building indexes or checking the foreign keys.
+Below PostgreSQL 18 the foreign keys are dropped instead, as the partitioned table has none there (see above).
 A default partition with no other partition has no bound to check, so the attach is a catalog change: the conversion took
 0.03 to 0.08 seconds for tables of 1 and 40 million rows (121 MB and 4.9 GB), however large the table. The old table stays
 in the extension and registered for `pg_dump`, as a new database's default partition is, and keeps its storage options,

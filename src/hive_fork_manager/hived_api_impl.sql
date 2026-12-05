@@ -687,6 +687,19 @@ $function$
 LANGUAGE sql STABLE
 ;
 
+-- Whether hafd.account_operations keeps its foreign keys on a server of version _server_version_num, the current one
+-- by default. Below PostgreSQL 18 a partitioned table takes no NOT VALID foreign key, and a validated one would be checked
+-- by a scan of the whole table each time it is added again (after a massive sync, after a partition swap), so there the
+-- partitioned table has none: its saved foreign keys are not restored, and those a swap drops are not added again.
+CREATE OR REPLACE FUNCTION hive.account_operations_keeps_foreign_keys( _server_version_num INTEGER DEFAULT current_setting( 'server_version_num' )::INTEGER )
+RETURNS BOOLEAN
+AS
+$function$
+  SELECT _server_version_num >= 180000 OR NOT hive.is_account_operations_partitioned();
+$function$
+LANGUAGE sql STABLE
+;
+
 -- The tables that hold the rows of hafd.account_operations, by name: its partitions, or the table itself when it is
 -- not partitioned. Read from the catalog, without locking them: pg_partition_tree would lock each until the caller's
 -- transaction ends, so that sessions which each lock a partition of their own for an index build would deadlock.
@@ -2420,6 +2433,14 @@ DECLARE
     __command TEXT;
     __cursor REFCURSOR;
 BEGIN
+    IF _table_name = 'hafd.account_operations' AND NOT hive.account_operations_keeps_foreign_keys() THEN
+        DELETE FROM hafd.indexes_constraints WHERE table_name = _table_name AND is_foreign_key;
+        IF FOUND THEN
+            RAISE NOTICE 'Not restoring the foreign keys of the partitioned hafd.account_operations: PostgreSQL % takes no NOT VALID foreign key on a partitioned table', current_setting( 'server_version' );
+        END IF;
+        RETURN;
+    END IF;
+
     --restoring foreign keys
     OPEN __cursor FOR ( SELECT command FROM hafd.indexes_constraints WHERE table_name = _table_name AND is_foreign_key = TRUE AND status = 'missing' );
     LOOP
