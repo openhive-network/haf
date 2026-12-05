@@ -49,6 +49,9 @@ RELEASE_LINE = "Massive sync pacing ends: HAF's head "
 # the committed head at which the release test's pacing ends, well before the end of the replay
 RELEASE_HEAD = 10_000
 NOT_PACED_LINE = f"Massive sync pacing does not pace context {CONTEXT}: "
+STALLED_LINE = f"{NOT_PACED_LINE}it has not moved for "
+# how long the stopped application's context may go without moving, far shorter than the replay pauses for it
+STALL_TIME_SECONDS = 5
 
 
 # test-tools' NodeConfig has no member for the option, so it goes to hived on the command line. The class is built
@@ -61,10 +64,12 @@ _NodeArgumentsWithPacing = type(
             "psql_massive_sync_pacing": str | None,
             "psql_massive_sync_pacing_dense_ops_per_block": str | None,
             "psql_massive_sync_pacing_release_distance": str | None,
+            "psql_massive_sync_pacing_stall_time": str | None,
         },
         "psql_massive_sync_pacing": None,
         "psql_massive_sync_pacing_dense_ops_per_block": None,
         "psql_massive_sync_pacing_release_distance": None,
+        "psql_massive_sync_pacing_stall_time": None,
     },
 )
 
@@ -92,6 +97,20 @@ def hived_paces_by_density() -> bool:
 def hived_releases_pacing() -> bool:
     """Whether the hived under test ends pacing near the end of a massive sync (psql-massive-sync-pacing-release-distance)."""
     return "--psql-massive-sync-pacing-release-distance" in hived_help()
+
+
+def hived_skips_stalled_contexts() -> bool:
+    """Whether the hived under test stops pacing a context that does not move (psql-massive-sync-pacing-stall-time)."""
+    return "--psql-massive-sync-pacing-stall-time" in hived_help()
+
+
+def pause_durations(log: str) -> list[float]:
+    """The seconds of each pause, from its PROFILE line."""
+    return [
+        float(line.partition(PAUSE_END_LINE)[2].split(" s,", 1)[0])
+        for line in log.splitlines()
+        if PAUSE_END_LINE in line
+    ]
 
 
 def pacing_to_the_end() -> str | None:
@@ -527,4 +546,60 @@ def test_massive_sync_does_not_wait_for_a_context_restoring_its_indexes(
     )
     assert PAUSE_LINE not in log, (
         "the replay paused for a context restoring its indexes"
+    )
+
+
+def test_massive_sync_does_not_wait_for_a_stopped_application(
+    haf_node: HafNode,
+) -> None:
+    """
+    A registered context whose application never runs stays at block 0 in no stage, which processing_blocks counts as
+    processing: the replay pauses for it only until it has not moved for psql-massive-sync-pacing-stall-time, then
+    runs to its end without pausing again, long before psql-massive-sync-pacing-max-pause.
+    """
+    if not hived_skips_stalled_contexts():
+        pytest.skip(
+            "the hived under test paces a context that does not move (no --psql-massive-sync-pacing-stall-time option)"
+        )
+    # GIVEN
+    init_node, stop_block = create_block_log()
+    engine = sqlalchemy.create_engine(
+        haf_node.database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    register_mock_app(engine)
+
+    # WHEN
+    replay(
+        haf_node,
+        init_node,
+        stop_block,
+        arguments=_NodeArgumentsWithPacing(
+            psql_massive_sync_pacing_dense_ops_per_block="0",
+            psql_massive_sync_pacing_release_distance="0",
+            psql_massive_sync_pacing_stall_time=str(STALL_TIME_SECONDS),
+        ),
+    )
+    wait_for_committed_head(engine, stop_block)
+
+    # THEN
+    engine.dispose()
+    assert_are_blocks_sync_with_haf_db(haf_node, stop_block)
+    log = (haf_node.directory / "stderr.log").read_text(errors="replace")
+    before_stall, stalled, after_stall = log.partition(STALLED_LINE)
+    assert stalled, (
+        "hived did not report that it does not pace the stopped application's context"
+    )
+    assert "s, at block 0, " in after_stall.splitlines()[0], (
+        f"the stopped context is not reported at block 0: {after_stall.splitlines()[0]}"
+    )
+    assert PAUSE_LINE in before_stall, (
+        "the replay never paused for the context before hived stopped pacing it"
+    )
+    assert PAUSE_LINE not in after_stall, (
+        "the replay paused for the context after hived stopped pacing it"
+    )
+    # the stall clock starts at the context's first reading, at most a poll before a pause does
+    durations = pause_durations(log)
+    assert all(t <= STALL_TIME_SECONDS + 5 for t in durations), (
+        f"a pause outlived the stall time: {durations}"
     )
