@@ -605,7 +605,37 @@ by PostgreSQL, until the next massive sync rebuilds them.
 
 A database created before this version keeps its plain table, whose reorder copies the sorted ranges back as
 described above. The update leaves the table as it is: its schema verifies against a partitioned one, as the
-partitions are not compared. The partitioned layout comes with a database created anew, filled by a replay.
+partitions are not compared. The partitioned layout comes with a database created anew, filled by a replay, or with
+the update below.
+
+###### Partitioning the plain table of an existing database
+
+`hive_fork_manager_update_script_generator.sh --partition-account-operations` converts the plain table into the
+partitioned layout in place, as the first step of the update's transaction (`hive_update.partition_account_operations()`),
+so that a failure leaves the database on the deployed version with its plain table. No row is moved: the plain table,
+renamed `hafd.account_operations_default`, becomes the default partition of a new, partitioned `hafd.account_operations`,
+as a new database's default partition holds the rows until the first reorder. Its indexes and constraints are renamed as
+a partition's (e.g. `hive_account_operations_uq1_default`) and created under their names on the new table before the
+attach, its foreign keys too, so that the attach attaches them instead of building indexes or checking the foreign keys.
+A default partition with no other partition has no bound to check, so the attach is a catalog change: the conversion took
+0.03 to 0.08 seconds for tables of 1 and 40 million rows (121 MB and 4.9 GB), however large the table. The old table stays
+in the extension and registered for `pg_dump`, as a new database's default partition is, and keeps its storage options,
+which the reorder gives the partitions it attaches; the new table is added to the extension and gets the old one's owner,
+privileges and comments. The views and routines that depend on the old table, its row type included, as the signature of
+`hive.push_block` does, wherever they are (hive's, the contexts' views, an application's own views and functions), are saved,
+dropped and recreated on the new table with their owners, privileges, comments and extension membership. A materialized
+view on the table is filled again, which takes as long as its query. The conversion refuses, and the update fails without
+changing the database, when another kind of object depends on the table (a column of its row type, a trigger, a rule), naming
+it, and when a reorder of the table is in progress. It runs only in an update to another version: for a database at the new
+version already, the script changes nothing and says so.
+
+The table's rows stay in its default partition, read and written as the plain table's were, until a massive sync's restore
+reorders them into range partitions as described above, so the faster restore starts with the next massive sync. Until then,
+or until `hived` analyzes the table after a massive sync, the partitioned table itself has no statistics;
+`ANALYZE hafd.account_operations;` gives it them.
+
+The conversion cannot be undone in place. Running it on a production node (an API node, a long-running node) is the
+operator's decision: stop `hived` and the applications, try it first on a copy of the node's database, and keep a backup.
 
 #### Managing Table Vacuuming
 
@@ -977,6 +1007,8 @@ To use this script you have to rebuild the project and then run `hive_fork_manag
 5. Checks for any tables using types or domains from the `hive` schema:
         - If such tables exist, the update is aborted because their columns would be removed when the `hive` schema is dropped.
 6. The remaining steps run in one transaction, so when any of them fails the database stays on the deployed version with all its objects:
+    - Given `--partition-account-operations`, a plain `hafd.account_operations` is converted into the partitioned layout
+      (see 'Partitioning the plain table of an existing database').
     - Every view, materialized view (with its indexes), function and procedure outside the `hive` and `hafd` schemas that depends,
       directly or through other objects, on anything in the `hive` schema is saved to the `deps_saved_ddl` table: its definition,
       owner, privileges and comments. These objects would otherwise be cascade-deleted when the schema is dropped.

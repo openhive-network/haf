@@ -80,7 +80,7 @@ update_database() {
     exec_sql "UPDATE pg_extension SET extversion = '1.0' WHERE extname = 'hive_fork_manager';"
     # The installed generator, not the one cmake configured in $HAF_DIR: a reused image carries
     # only the update script of the commit it was built from, which can differ from HEAD.
-    sudo "/usr/share/postgresql/$POSTGRES_VERSION/extension/hive_fork_manager_update_script_generator.sh" --haf-db-name="$UPDATE_DB_NAME"
+    sudo "/usr/share/postgresql/$POSTGRES_VERSION/extension/hive_fork_manager_update_script_generator.sh" --haf-db-name="$UPDATE_DB_NAME" "$@"
 }
 
 failswith() {(
@@ -376,6 +376,47 @@ interrupt_account_operations_reorder() {
         return
     fi
     exec_sql "CALL hive.proc_do_account_operations_reorder_steps( 'sort' )"
+}
+
+# Fills the plain hafd.account_operations with rows of accounts and operations that do not exist (its foreign keys are
+# not checked meanwhile), clusters it on hive_account_operations_uq1, as hived did, and gives it what partitioning it has
+# to keep: a reader's privilege, a comment, an application's view on it and a view on that view, a context's views, and
+# an application's function taking its row type.
+create_plain_account_operations_dependents() {
+    exec_sql "DO \$\$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'update_test_ao_reader') THEN CREATE ROLE update_test_ao_reader; END IF;
+              END \$\$;
+              SET session_replication_role = replica;
+              INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
+              SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 20000 ) i;
+              RESET session_replication_role;
+              ALTER TABLE hafd.account_operations CLUSTER ON hive_account_operations_uq1;
+              GRANT SELECT ON hafd.account_operations TO update_test_ao_reader;
+              COMMENT ON TABLE hafd.account_operations IS 'account histories';
+              CREATE SCHEMA ao_app;
+              SELECT hive.app_create_context('ao_app', 'ao_app');
+              CREATE VIEW ao_app.history_lengths AS SELECT account_id, count(*) AS operations FROM hafd.account_operations GROUP BY account_id;
+              CREATE VIEW ao_app.longest_history AS SELECT max(operations) AS operations FROM ao_app.history_lengths;
+              GRANT USAGE ON SCHEMA hafd, ao_app TO update_test_ao_reader;
+              GRANT SELECT ON ao_app.history_lengths TO update_test_ao_reader;
+              CREATE FUNCTION ao_app.count_rows(_rows hafd.account_operations[]) RETURNS INT LANGUAGE sql AS \$\$ SELECT cardinality(_rows) \$\$;"
+}
+
+# The objects depending on hafd.account_operations that partitioning it recreates: their definitions and privileges.
+account_operations_dependents_snapshot() {
+    exec_sql "SELECT c.oid::regclass::text, pg_get_viewdef(c.oid), c.relacl::text FROM pg_class c
+              WHERE c.relnamespace = 'ao_app'::regnamespace AND c.relkind = 'v'
+              UNION ALL
+              SELECT p.oid::regprocedure::text, pg_get_functiondef(p.oid), p.proacl::text FROM pg_proc p
+              WHERE p.pronamespace = 'ao_app'::regnamespace
+              ORDER BY 1"
+}
+
+# Whether relation $1 reads the partitioned hafd.account_operations, not the plain table it replaced.
+reads_partitioned_account_operations() {
+    exec_sql "SELECT EXISTS (SELECT 1 FROM pg_rewrite r JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+                             WHERE r.ev_class = '$1'::regclass AND d.refobjid = 'hafd.account_operations'::regclass)
+                     AND (SELECT relkind FROM pg_class WHERE oid = 'hafd.account_operations'::regclass) = 'p'"
 }
 
 deployed_version() {
@@ -1011,5 +1052,85 @@ for reorder_step in staging sorting pending; do
     [ "$(count_account_operations_reorder_tables)" = "0" ] \
         || { echo "TEST FAILED: the restore left the reorder's tables after the reorder interrupted at $reorder_step"; exit 87; }
 done
+
+printf "\nTEST: Upgrade a database created before hafd.account_operations was partitioned with --partition-account-operations, while a table has a column of the table's row type. The update should fail and leave the table plain.\n"
+prepare_pre_partitioning_sql_script 2222222222222222222222222222222222222222
+prepare_database --version="2222222222222222222222222222222222222222"
+exec_sql "CREATE TABLE public.account_operation_copies( account_operation hafd.account_operations )"
+update_output=$(failswith 1 update_database --partition-account-operations 2>&1) || { echo "$update_output"; exit 88; }
+echo "$update_output"
+grep -q "Objects depend on hafd.account_operations that partitioning it cannot recreate: table column public.account_operation_copies.account_operation" <<< "$update_output" \
+    || { echo "TEST FAILED: the refusal does not name the column of the table's row type"; exit 89; }
+[ "$(deployed_version)" = "1.0" ] && [ "$(exec_sql "SELECT relkind FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")" = "r" ] \
+    || { echo "TEST FAILED: a failed partitioning left the update or the partitioned table in place"; exit 90; }
+check_accepts_connections
+
+printf "\nTEST: Upgrade a database created before hafd.account_operations was partitioned, whose deployed libhfm is not shipped, with --partition-account-operations. The plain table should become the default partition of a partitioned one with its rows, indexes, foreign keys and storage options, the hafd schema be a fresh install's, and the table's privileges, comment, dependent views and routines be kept on the partitioned table. A following massive sync should then reorder it into range partitions.\n"
+prepare_database
+fresh_hafd_schema=$(hafd_schema_snapshot)
+prepare_pre_partitioning_sql_script 2222222222222222222222222222222222222222
+prepare_database --version="2222222222222222222222222222222222222222"
+create_plain_account_operations_dependents
+plain_oid=$(exec_sql "SELECT 'hafd.account_operations'::regclass::oid")
+plain_acl=$(exec_sql "SELECT relacl::text FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")
+dependents_before=$(account_operations_dependents_snapshot)
+unship_deployed_libhfm
+update_output=$(update_database --partition-account-operations 2>&1) || { echo "$update_output"; exit 91; }
+echo "$update_output"
+check_accepts_connections
+[ "$(exec_sql "SELECT relkind FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")" = "p" ] \
+    && [ "$(exec_sql "SELECT partdefid FROM pg_partitioned_table WHERE partrelid = 'hafd.account_operations'::regclass")" = "$plain_oid" ] \
+    && [ "$(exec_sql "SELECT 'hafd.account_operations_default'::regclass::oid")" = "$plain_oid" ] \
+    && [ "$(exec_sql "SELECT count(*) FROM hafd.account_operations")" = "20000" ] \
+    || { echo "TEST FAILED: the plain hafd.account_operations is not the default partition of the partitioned one, with its rows"; exit 92; }
+[ "$(exec_sql "SELECT count(*) FROM pg_inherits WHERE inhparent IN ('hafd.hive_account_operations_uq1'::regclass, 'hafd.hive_account_operations_account_id_op_type_id_idx'::regclass)
+                AND inhrelid IN ('hafd.hive_account_operations_uq1_default'::regclass, 'hafd.hive_account_operations_account_id_op_type_id_idx_default'::regclass)")" = "2" ] \
+    && [ "$(exec_sql "SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1_default'::regclass")" = "t" ] \
+    && [ "$(exec_sql "SELECT count(*) FROM pg_constraint WHERE conrelid = 'hafd.account_operations_default'::regclass AND contype = 'f' AND conparentid <> 0 AND NOT convalidated")" = "3" ] \
+    || { echo "TEST FAILED: the default partition's indexes and foreign keys are not those of the plain table, attached to the partitioned table's"; exit 93; }
+check_account_operations_uq1
+[ "$(exec_sql "SELECT relacl::text FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")" = "$plain_acl" ] \
+    && [ "$(exec_sql "SELECT obj_description('hafd.account_operations'::regclass, 'pg_class')")" = "account histories" ] \
+    || { echo "TEST FAILED: the partitioned hafd.account_operations lacks the privileges or the comment of the plain table"; exit 94; }
+[ "$(exec_sql "SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'hive_fork_manager'
+                WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'e' AND d.objid IN ('hafd.account_operations'::regclass, 'hafd.account_operations_default'::regclass)")" = "2" ] \
+    && [ "$(exec_sql "SELECT 'hafd.account_operations'::regclass = ANY (extconfig) AND 'hafd.account_operations_default'::regclass = ANY (extconfig) FROM pg_extension WHERE extname = 'hive_fork_manager'")" = "t" ] \
+    || { echo "TEST FAILED: the partitioned hafd.account_operations and its default partition are not both in the extension and registered for pg_dump"; exit 95; }
+# the reader's privilege, which the plain table keeps as the default partition, is no part of a fresh install
+exec_sql "REVOKE SELECT ON hafd.account_operations_default FROM update_test_ao_reader"
+check_hafd_schema_equals "$fresh_hafd_schema"
+[ "$(account_operations_dependents_snapshot)" = "$dependents_before" ] \
+    || { printf "TEST FAILED: the views or routines depending on hafd.account_operations changed:\nBefore:\n%s\nAfter:\n%s\n" "$dependents_before" "$(account_operations_dependents_snapshot)"; exit 96; }
+for view in ao_app.history_lengths ao_app.account_operations_view hive.account_operations_view; do
+    [ "$(reads_partitioned_account_operations "$view")" = "t" ] \
+        || { echo "TEST FAILED: $view does not read the partitioned hafd.account_operations"; exit 97; }
+done
+[ "$(exec_sql "SELECT operations FROM ao_app.longest_history")" = "207" ] \
+    && [ "$(exec_sql "SET ROLE update_test_ao_reader; SELECT count(*) FROM ao_app.history_lengths; SELECT count(*) FROM hafd.account_operations")" = "$(printf '97\n20000')" ] \
+    || { echo "TEST FAILED: the application's views, or the reader's privileges, do not work on the partitioned hafd.account_operations"; exit 98; }
+for routine in "ao_app.count_rows(hafd.account_operations[])" \
+               "hive.push_block(hafd.blocks, hafd.transactions[], hafd.transactions_multisig[], hafd.operations[], hafd.accounts[], hafd.account_operations[], hafd.applied_hardforks[])"; do
+    [ "$(exec_sql "SELECT (SELECT typarray FROM pg_type WHERE typrelid = 'hafd.account_operations'::regclass) = ANY (proargtypes::oid[]) FROM pg_proc WHERE oid = '$routine'::regprocedure")" = "t" ] \
+        || { echo "TEST FAILED: $routine does not take the row type of the partitioned hafd.account_operations"; exit 99; }
+done
+[ "$(exec_sql "SELECT ao_app.count_rows(ARRAY(SELECT a FROM hafd.account_operations a LIMIT 3))")" = "3" ] \
+    || { echo "TEST FAILED: ao_app.count_rows does not work on rows of the partitioned hafd.account_operations"; exit 100; }
+# a massive sync: the indexes and foreign keys are dropped, rows of a new account inserted, and the indexes restored
+exec_sql "SELECT hive.disable_fk_of_irreversible();
+          SELECT hive.disable_indexes_of_irreversible();
+          INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
+          SELECT 1000, 1000, i, 20000 + i, 1 FROM generate_series( 1, 100 ) i;" > /dev/null
+exec_sql "CALL hive.proc_restore_indexes('hafd.account_operations');"
+[ "$(exec_sql "SELECT count(*) FROM pg_inherits WHERE inhparent = 'hafd.account_operations'::regclass")" -gt "1" ] \
+    && [ "$(exec_sql "SELECT count(*) FROM ONLY hafd.account_operations_default")" = "0" ] \
+    && [ "$(exec_sql "SELECT count(*) FROM hafd.account_operations")" = "20100" ] \
+    && [ "$(exec_sql "SELECT hive.account_operations_copyback_state()")" = "" ] \
+    && [ "$(exec_sql "SELECT bool_and(indisvalid) AND count(*) = 2 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass")" = "t" ] \
+    || { echo "TEST FAILED: the massive sync's restore did not reorder the partitioned hafd.account_operations into range partitions with their indexes"; exit 101; }
+# live sync: a new account's row goes to the last range partition, and is removed again
+[ "$(exec_sql "INSERT INTO hafd.account_operations VALUES (2000, 2000, 1, 30000, 1) RETURNING tableoid::regclass <> 'hafd.account_operations_default'::regclass")" = "t" ] \
+    && [ "$(exec_sql "DELETE FROM hafd.account_operations WHERE account_id = 2000 RETURNING account_op_seq_no")" = "1" ] \
+    && [ "$(exec_sql "SELECT operations FROM ao_app.longest_history")" = "207" ] \
+    || { echo "TEST FAILED: rows are not inserted into and removed from the reordered partitions of hafd.account_operations"; exit 102; }
 
 echo "Succeeded"

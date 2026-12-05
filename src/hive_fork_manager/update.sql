@@ -126,18 +126,18 @@ end;
 $BODY$;
 
 /**
-Objects outside the extension that `DROP SCHEMA hive CASCADE`, which starts every update script,
-would drop with the schema: the closure of pg_depend over normal, automatic and internal dependencies,
-starting from the hive schema. An internal part (a view's rewrite rule, a row type) stands for the
-object that owns it, and a column of a view for the whole view.
+The objects that `DROP ... CASCADE` of an object would drop with it: the closure of pg_depend over normal, automatic
+and internal dependencies, starting from the object (not returned itself). An internal part (a view's rewrite rule, a
+row type) stands for the object that owns it, and a column of a view for the whole view. `is_member` tells an object
+of the hive_fork_manager extension.
 */
-CREATE OR REPLACE FUNCTION hive_update.find_hive_dependents()
-    RETURNS TABLE( classid OID, objid OID, objsubid INTEGER, object_type TEXT, object_schema TEXT, object_identity TEXT )
+CREATE OR REPLACE FUNCTION hive_update.find_dependents( _classid OID, _objid OID )
+    RETURNS TABLE( classid OID, objid OID, objsubid INTEGER, object_type TEXT, object_schema TEXT, object_identity TEXT, is_member BOOLEAN )
     LANGUAGE sql
     STABLE
 AS $BODY$
 WITH RECURSIVE dropped( classid, objid, objsubid ) AS (
-    SELECT 'pg_namespace'::regclass::oid, 'hive'::regnamespace::oid, 0
+    SELECT _classid, _objid, 0
     UNION
     SELECT dependent.classid, dependent.objid, dependent.objsubid
     FROM dropped
@@ -162,22 +162,37 @@ normalized AS (
     LEFT JOIN pg_class c ON dropped.classid = 'pg_class'::regclass AND c.oid = dropped.objid
 )
 SELECT normalized.classid, normalized.objid, normalized.objsubid, o.type, s.object_schema, o.identity
+     , EXISTS (
+           SELECT 1 FROM pg_depend member
+           JOIN pg_extension e ON e.oid = member.refobjid AND e.extname = 'hive_fork_manager'
+           WHERE member.classid = normalized.classid AND member.objid = normalized.objid
+             AND member.refclassid = 'pg_extension'::regclass AND member.deptype = 'e'
+       )
 FROM normalized
 CROSS JOIN LATERAL pg_identify_object( normalized.classid, normalized.objid, normalized.objsubid ) AS o
 CROSS JOIN LATERAL pg_identify_object_as_address( normalized.classid, normalized.objid, normalized.objsubid ) AS a
 -- an object without a schema of its own (a column default, a trigger) is addressed by its table's schema first
 CROSS JOIN LATERAL ( SELECT COALESCE( o.schema, a.object_names[ 1 ] ) AS object_schema ) AS s
-WHERE s.object_schema NOT IN ( 'hive', 'hafd', 'hive_update', 'pg_toast' )
+WHERE NOT ( normalized.classid = _classid AND normalized.objid = _objid )
   AND NOT EXISTS (
       SELECT 1 FROM pg_depend part
       WHERE part.classid = normalized.classid AND part.objid = normalized.objid AND part.deptype = 'i'
   )
-  AND NOT EXISTS (
-      SELECT 1 FROM pg_depend member
-      JOIN pg_extension e ON e.oid = member.refobjid AND e.extname = 'hive_fork_manager'
-      WHERE member.classid = normalized.classid AND member.objid = normalized.objid
-        AND member.refclassid = 'pg_extension'::regclass AND member.deptype = 'e'
-  )
+$BODY$;
+
+/**
+Objects outside the extension that `DROP SCHEMA hive CASCADE`, which starts every update script,
+would drop with the schema (see `find_dependents`).
+*/
+CREATE OR REPLACE FUNCTION hive_update.find_hive_dependents()
+    RETURNS TABLE( classid OID, objid OID, objsubid INTEGER, object_type TEXT, object_schema TEXT, object_identity TEXT )
+    LANGUAGE sql
+    STABLE
+AS $BODY$
+SELECT d.classid, d.objid, d.objsubid, d.object_type, d.object_schema, d.object_identity
+FROM hive_update.find_dependents( 'pg_namespace'::regclass, 'hive'::regnamespace ) d
+WHERE d.object_schema NOT IN ( 'hive', 'hafd', 'hive_update', 'pg_toast' )
+  AND NOT d.is_member
 $BODY$;
 
 /**
@@ -330,6 +345,178 @@ BEGIN
     IF __failures IS NOT NULL THEN
         RAISE EXCEPTION E'Could not restore objects that depend on the hive schema:\n%', __failures;
     END IF;
+END;
+$BODY$;
+
+/**
+Converts the plain hafd.account_operations of a database created before the table was partitioned into the layout a
+database created anew has, in the caller's transaction, without moving a row: the plain table, renamed
+hafd.account_operations_default, becomes the default partition of a new hafd.account_operations partitioned by ranges
+of account_id, as a new database's default partition holds the rows until the first reorder. The table's indexes and
+constraints are created on the new, empty table under their names, after those of the old table are renamed as the
+default partition's (hive.account_operations_partition_index_name), so that the attach attaches them instead of
+building them, and its foreign keys too, so that it attaches them instead of checking them. The attach is a catalog
+change: a default partition with no other partition has no constraint to check. The renamed table stays in the
+extension and registered for pg_dump, as a new database's default partition is; the new table is added to the
+extension (the update script registers it for pg_dump).
+The new table gets the old one's owner, privileges and comments. The views and routines that depend on the old table
+(its row type included, as hive.push_block's signature does) are saved, dropped and recreated on the new table, each with
+its owner, privileges, comments and extension membership, wherever they are: hive's, a context's, an application's own.
+A materialized view is filled again. Raises an exception naming any other object that depends on the table, which it
+cannot recreate, and when a reorder of the table is in progress. Returns a line for each step. Needs the hive event
+triggers disabled when the deployed libhfm is not loadable.
+*/
+CREATE OR REPLACE FUNCTION hive_update.partition_account_operations()
+    RETURNS SETOF TEXT
+    LANGUAGE plpgsql
+    VOLATILE
+    -- every statement names its objects with their schema, as pg_get_*def print them then
+    SET search_path = pg_catalog
+AS $BODY$
+DECLARE
+    __table OID := 'hafd.account_operations'::regclass;
+    __start_time TIMESTAMP := clock_timestamp();
+    __unsupported TEXT;
+    __object RECORD;
+    __statement TEXT;
+    __drops TEXT[] := '{}';
+    __memberships TEXT[] := '{}';
+    __renames TEXT[];
+    __definitions TEXT[];
+BEGIN
+    IF ( SELECT relkind FROM pg_class WHERE oid = __table ) = 'p' THEN
+        RETURN NEXT 'hafd.account_operations is partitioned already';
+        RETURN;
+    END IF;
+    IF to_regclass( 'hafd.account_operations_default' ) IS NOT NULL THEN
+        RAISE EXCEPTION 'hafd.account_operations_default exists, the name the plain hafd.account_operations is to be given';
+    END IF;
+    IF EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ) THEN
+        RAISE EXCEPTION 'A reorder of hafd.account_operations is in progress'
+            USING HINT = 'Let hived finish its post-replay index restore, or drop the reorder''s tables, before hafd.account_operations is partitioned.';
+    END IF;
+    -- what is saved here is restored here, by restore_hive_dependents, which restores everything saved
+    IF EXISTS( SELECT 1 FROM hafd.deps_saved_ddl ) THEN
+        RAISE EXCEPTION 'hafd.deps_saved_ddl holds saved objects, which restoring the dependents of hafd.account_operations would restore too';
+    END IF;
+
+    LOCK TABLE hafd.account_operations IN ACCESS EXCLUSIVE MODE;
+
+    CREATE TEMP TABLE account_operations_dependents ON COMMIT DROP AS
+    SELECT d.*, c.relkind, p.prokind
+    FROM hive_update.find_dependents( 'pg_class'::regclass, __table ) d
+    LEFT JOIN pg_class c ON d.classid = 'pg_class'::regclass AND c.oid = d.objid
+    LEFT JOIN pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid;
+
+    -- the table's own indexes and constraints move with it; an index of a materialized view is saved with the view
+    SELECT string_agg( format( '%s %s', d.object_type, d.object_identity ), ', ' ORDER BY d.object_identity ) INTO __unsupported
+    FROM account_operations_dependents d
+    WHERE NOT COALESCE( d.relkind IN ( 'v', 'm' ) AND d.objsubid = 0, FALSE )
+      AND NOT COALESCE( d.prokind IN ( 'f', 'p', 'w' ), FALSE )
+      AND NOT EXISTS (
+          SELECT 1 FROM pg_constraint co WHERE d.classid = 'pg_constraint'::regclass AND co.oid = d.objid AND co.conrelid = __table
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM pg_index i JOIN pg_class r ON r.oid = i.indrelid
+          WHERE d.relkind = 'i' AND i.indexrelid = d.objid AND ( r.oid = __table OR r.relkind = 'm' )
+      );
+    IF __unsupported IS NOT NULL THEN
+        RAISE EXCEPTION 'Objects depend on hafd.account_operations that partitioning it cannot recreate: %', __unsupported
+            USING HINT = 'Drop them before hafd.account_operations is partitioned and recreate them after it.';
+    END IF;
+
+    FOR __object IN
+        SELECT d.objid, d.object_identity, d.is_member, d.relkind IS NOT NULL AS is_view
+             , CASE WHEN d.relkind = 'm' THEN 'MATERIALIZED VIEW' WHEN d.relkind = 'v' THEN 'VIEW'
+                    WHEN d.prokind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS kind
+        FROM account_operations_dependents d
+        WHERE d.relkind IN ( 'v', 'm' ) OR d.prokind IN ( 'f', 'p', 'w' )
+        ORDER BY d.object_identity
+    LOOP
+        IF __object.is_view THEN
+            PERFORM hive_update.deps_save_view( __object.objid );
+        ELSE
+            PERFORM hive_update.deps_save_routine( __object.objid );
+        END IF;
+        -- an extension's object is dropped once it is no longer one; the identities name the table's row type by its name,
+        -- which is the new table's when the object is restored
+        IF __object.is_member THEN
+            EXECUTE format( 'ALTER EXTENSION hive_fork_manager DROP %s %s', __object.kind, __object.object_identity );
+            __memberships := __memberships || format( 'ALTER EXTENSION hive_fork_manager ADD %s %s', __object.kind, __object.object_identity );
+        END IF;
+        __drops := __drops || format( 'DROP %s IF EXISTS %s CASCADE', __object.kind, __object.object_identity );
+        RETURN NEXT format( 'Saving %s %s', lower( __object.kind ), __object.object_identity );
+    END LOOP;
+    -- CASCADE drops only objects saved above, the closure of the table's dependents
+    FOREACH __statement IN ARRAY __drops LOOP
+        EXECUTE __statement;
+    END LOOP;
+
+    -- read before the table is renamed, so that they name it hafd.account_operations; the NOT NULL and CHECK constraints
+    -- come with CREATE TABLE ... LIKE, and the foreign keys go last, once the indexes they may need exist
+    SELECT array_agg( format( 'ALTER TABLE hafd.account_operations_default RENAME CONSTRAINT %I TO %I', co.conname, n.name ) ORDER BY co.conname )
+    INTO __renames
+    FROM pg_constraint co
+    CROSS JOIN LATERAL ( SELECT left( co.conname, 62 - length( 'default' ) ) || '_default' AS name ) n
+    WHERE co.conrelid = __table AND co.contype IN ( 'p', 'u', 'x' );
+    SELECT __renames || array_agg( format( 'ALTER INDEX hafd.%I RENAME TO %I', c.relname, left( c.relname, 62 - length( 'default' ) ) || '_default' ) ORDER BY c.relname )
+    INTO __renames
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE i.indrelid = __table AND NOT EXISTS( SELECT 1 FROM pg_constraint co WHERE co.conindid = i.indexrelid AND co.conrelid = __table );
+    SELECT array_agg( d.definition ORDER BY d.is_foreign_key, d.name ) INTO __definitions
+    FROM (
+        SELECT co.conname AS name, co.contype = 'f' AS is_foreign_key
+             , format( 'ALTER TABLE hafd.account_operations ADD CONSTRAINT %I %s', co.conname, pg_get_constraintdef( co.oid ) ) AS definition
+        FROM pg_constraint co
+        WHERE co.conrelid = __table AND co.contype IN ( 'p', 'u', 'x', 'f' )
+        UNION ALL
+        SELECT c.relname, FALSE, pg_get_indexdef( i.indexrelid )
+        FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        WHERE i.indrelid = __table AND NOT EXISTS( SELECT 1 FROM pg_constraint co WHERE co.conindid = i.indexrelid AND co.conrelid = __table )
+    ) d;
+
+    ALTER TABLE hafd.account_operations RENAME TO account_operations_default;
+    FOREACH __statement IN ARRAY COALESCE( __renames, '{}' ) LOOP
+        EXECUTE __statement;
+    END LOOP;
+
+    CREATE TABLE hafd.account_operations (
+        LIKE hafd.account_operations_default INCLUDING COMMENTS INCLUDING CONSTRAINTS INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY
+    ) PARTITION BY RANGE ( account_id );
+    EXECUTE format( 'ALTER TABLE hafd.account_operations OWNER TO %I', ( SELECT pg_get_userbyid( relowner ) FROM pg_class WHERE oid = __table ) );
+    IF ( SELECT relacl IS NOT NULL FROM pg_class WHERE oid = __table ) THEN
+        EXECUTE format( 'REVOKE ALL ON hafd.account_operations FROM PUBLIC, %I', ( SELECT pg_get_userbyid( relowner ) FROM pg_class WHERE oid = __table ) );
+    END IF;
+    FOR __statement IN
+        SELECT format( 'GRANT %s%s ON hafd.account_operations TO %s%s', acl.privilege_type, CASE WHEN a.attname IS NOT NULL THEN format( ' ( %I )', a.attname ) ELSE '' END,
+                       CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE quote_ident( pg_get_userbyid( acl.grantee ) ) END,
+                       CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END )
+        FROM (
+            SELECT c.relacl AS acl, NULL::NAME AS attname FROM pg_class c WHERE c.oid = __table
+            UNION ALL
+            SELECT a.attacl, a.attname FROM pg_attribute a WHERE a.attrelid = __table AND a.attacl IS NOT NULL AND NOT a.attisdropped
+        ) a
+        CROSS JOIN LATERAL aclexplode( a.acl ) WITH ORDINALITY AS acl
+        ORDER BY a.attname NULLS FIRST, acl.ordinality
+    LOOP
+        EXECUTE __statement;
+    END LOOP;
+    EXECUTE format( 'COMMENT ON TABLE hafd.account_operations IS %L', obj_description( __table, 'pg_class' ) );
+
+    FOREACH __statement IN ARRAY COALESCE( __definitions, '{}' ) LOOP
+        EXECUTE __statement;
+    END LOOP;
+    ALTER TABLE hafd.account_operations ATTACH PARTITION hafd.account_operations_default DEFAULT;
+    ALTER EXTENSION hive_fork_manager ADD TABLE hafd.account_operations;
+    RETURN NEXT format( 'Attached the plain hafd.account_operations as hafd.account_operations_default, the default partition of the partitioned hafd.account_operations, with %s indexes and constraints'
+                      , COALESCE( cardinality( __definitions ), 0 ) );
+
+    RETURN QUERY SELECT hive_update.restore_hive_dependents();
+    FOREACH __statement IN ARRAY __memberships LOOP
+        EXECUTE __statement;
+    END LOOP;
+
+    RETURN NEXT format( 'Partitioned hafd.account_operations in %s seconds', EXTRACT( EPOCH FROM clock_timestamp() - __start_time ) );
 END;
 $BODY$;
 
