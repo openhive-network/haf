@@ -25,6 +25,9 @@ print_help () {
     echo "                       and install an exension inside."
     echo "                       Role MUST be earlier created on pointed Postgres instance !!!"
     echo "                       If omitted, defaults to haf_admin role."
+    echo "  --partition-account-operations  Converts a plain hafd.account_operations, of a database created before it was"
+    echo "                       partitioned, into the partitioned layout of a new database, in the update's transaction"
+    echo "                       (see 'Partitioning of hafd.account_operations' in hive_fork_manager's Readme.md)."
     echo
     echo "  --help               Display this help screen and exit"
     echo
@@ -136,6 +139,7 @@ finish() {
 
 DB_NAME="haf_block_log"
 DB_ADMIN="haf_admin"
+PARTITION_ACCOUNT_OPERATIONS=0
 POSTGRES_HOST="/var/run/postgresql"
 POSTGRES_PORT=5432
 
@@ -153,6 +157,9 @@ while [ $# -gt 0 ]; do
         ;;
     --haf-admin-account=*)
         DB_ADMIN="${1#*=}"
+        ;;
+    --partition-account-operations)
+        PARTITION_ACCOUNT_OPERATIONS=1
         ;;
     --help)
         print_help
@@ -231,6 +238,9 @@ check_commit_difference() {
   # Check if the commit IDs are the same
   if [ "$COMMIT_PREV_ID" = "$COMMIT_NEW_ID" ]; then
     echo "No changes detected between commits. Skipping update file generation."
+    if [ "$PARTITION_ACCOUNT_OPERATIONS" = 1 ]; then
+      echo "hafd.account_operations was not partitioned: it is partitioned only in an update to another version."
+    fi
     exit 0
   fi
 }
@@ -253,6 +263,15 @@ update_extension() {
   echo
   echo "Attempting to update your database..."
   db_sql "BEGIN"
+
+  # before the views and routines are saved, so that those depending on the table are saved as they read the new one
+  if [ "$PARTITION_ACCOUNT_OPERATIONS" = 1 ]; then
+    echo
+    echo "Partitioning hafd.account_operations..."
+    local partition_sql
+    partition_sql=$(without_hive_event_triggers "SELECT hive_update.partition_account_operations()")
+    db_sql "$partition_sql"
+  fi
 
   echo
   echo "Saving views and routines that depend on the hive schema..."
@@ -308,12 +327,12 @@ check_tables_dont_reference_haf_domains() {
     awk -F'|' '{print($1"."$2, "contains column", $3, "of type", $4"."$5, "which would be dropped on upgrade")} END{exit NR > 0 ? 4 : 0}'
 }
 
-# Runs DDL on hafd tables in one transaction with hive's event triggers disabled. Before ALTER EXTENSION
-# UPDATE the triggers' functions still call C functions of the deployed version's libhfm, which the new
-# image does not ship, so any ALTER TABLE would fail in them. The update alters only HAF's own tables, which
-# no context registers, so the triggers have nothing to guard there. A failure rolls back the DDL and the
+# Prints SQL that runs the given SQL with hive's event triggers disabled, to be run in one transaction. Before
+# ALTER EXTENSION UPDATE the triggers' functions still call C functions of the deployed version's libhfm, which
+# the new image does not ship, so any ALTER TABLE would fail in them. The update alters only HAF's own tables,
+# which no context registers, so the triggers have nothing to guard there. A failure rolls back the DDL and the
 # disabling alike.
-run_hafd_ddl() {
+without_hive_event_triggers() {
   local disable enable
   disable=$(db_sql "
     SELECT string_agg(format('ALTER EVENT TRIGGER %I DISABLE;', e.evtname), ' ')
@@ -324,7 +343,14 @@ run_hafd_ddl() {
                              CASE e.evtenabled WHEN 'R' THEN 'REPLICA' WHEN 'A' THEN 'ALWAYS' ELSE '' END), ' ')
     FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid
     WHERE p.pronamespace = 'hive'::regnamespace AND e.evtenabled <> 'D'")
-  db_sql "BEGIN; ${disable} $1; ${enable} COMMIT;"
+  echo "${disable} $1; ${enable}"
+}
+
+# Runs DDL on hafd tables in one transaction with hive's event triggers disabled (see without_hive_event_triggers).
+run_hafd_ddl() {
+  local ddl
+  ddl=$(without_hive_event_triggers "$1")
+  db_sql "BEGIN; ${ddl} COMMIT;"
 }
 
 # The work tables of a reorder of hafd.account_operations that hived's post-replay index restore left when
