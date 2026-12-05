@@ -48,6 +48,9 @@ struct max_lead
   /// Whether a lead of lead_blocks blocks, which hold lead_operations operations (nullopt: not counted, so the blocks
   /// alone decide), exceeds percent percent of this maximum.
   bool exceeded_by( int64_t lead_blocks, std::optional< int64_t > lead_operations, int64_t percent ) const;
+
+  /// This maximum, its blocks and operations factor times as many.
+  max_lead scaled( int64_t factor ) const { return { blocks * factor, operations * factor }; }
 };
 
 } } } // namespace hive::plugins::sql_serializer

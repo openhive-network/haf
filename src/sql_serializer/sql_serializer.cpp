@@ -1043,6 +1043,9 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-massive-sync-pacing", appbase::bpo::value<bool>()->default_value( massive_sync_pacing::settings{}.enabled ), "during a massive sync hived pauses dumping blocks while a context registered with hive.app_set_massive_sync_pacing, and not in its live stage (attached or detached), trails the head committed by hive.end_massive_sync by more than its maximum lead, until it is within 75% of it. false ignores the registrations")
                     ("psql-massive-sync-pacing-max-pause", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( massive_sync_pacing::settings{}.max_pause.count() ) ), "seconds a context registered for massive sync pacing may hold block dumping without a break before it is ignored, with a warning, until it is back within 75% of its maximum lead")
                     ("psql-massive-sync-pacing-release-distance", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.release_distance ), "massive sync pacing ends once HAF's head is within this many blocks of the block the massive sync ends at: the block log's head, or the block hived stops at, in a replay; the network head, estimated from the head block's time, in a P2P sync. So HAF reaches it, and starts its index phase, while the paced contexts finish. 0 paces to the end")
+                    ("psql-massive-sync-pacing-mode", appbase::bpo::value<std::string>()->default_value( to_string( pacing_rule::settings{}.mode ) ), "what massive sync pacing bounds a registered context's lead against: `head` the last block it may be given (HAF's committed head, or its operation stage hold); `spread` the block of the fastest paced context, when lower, so a context that falls behind the others holds HAF only once it trails the fastest by its maximum lead, while the fastest is bounded by the head; `slack` the head, but a context whose lag behind the head is no larger than psql-massive-sync-pacing-slack-window seconds before, so it keeps up with the head, may trail by psql-massive-sync-pacing-slack-factor times its maximum lead")
+                    ("psql-massive-sync-pacing-slack-window", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( pacing_rule::settings{}.slack_window.count() ) ), "in psql-massive-sync-pacing-mode slack: seconds over which a context must keep its lag behind the head from growing to be allowed its slack cap")
+                    ("psql-massive-sync-pacing-slack-factor", appbase::bpo::value<uint32_t>()->default_value( pacing_rule::settings{}.slack_factor ), "in psql-massive-sync-pacing-mode slack: the slack cap of a context that keeps up with the head, in times its maximum lead (blocks and operations)")
                     ("psql-massive-sync-pacing-dense-ops-per-block", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.dense_operations_per_block ), "a context's maximum lead of N blocks for massive sync pacing also allows N times this many operations (rows of hafd.operations) in the blocks it trails by: it holds block dumping only while it trails by more than both, and is within 75% of its maximum lead once within 75% of either. So the blocks bound the lead where the chain has more operations per block than this, and in its sparse early range the context may trail by more blocks. 0 bounds the lead by the blocks alone")
                     ("psql-operation-stage", appbase::bpo::value<bool>()->default_value( operation_stage::settings{}.enabled ), "hived stages, once, the operations of the 10,000-block ranges that the contexts that called hive.app_attach_staged_operations, and are not in their live stage (attached or detached), are about to read: each range into an UNLOGGED chunk loaded by COPY FREEZE, dropped once every such context passed it. While hived dumps a massive sync, those contexts are given blocks only up to the last staged chunk boundary below its head. Without such contexts it only checks for them every 2 s. false never stages, so those contexts read hafd.operations themselves")
                     ("psql-operation-stage-cap-mb", appbase::bpo::value<uint32_t>()->default_value( operation_stage::settings{}.cap_mb ), "MB the chunks of psql-operation-stage may take; a context that needs more is ignored, and reads hafd.operations itself, until it catches up. 0 takes 3% of shared_buffers")
@@ -1060,6 +1063,11 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
       options["psql-first-block"].as<uint32_t>() > 0u
     , "psql-first-block option value ${v} is less than 1"
     , ("v", options["psql-first-block"].as<uint32_t>() )
+  );
+  FC_ASSERT(
+      options["psql-massive-sync-pacing-slack-factor"].as<uint32_t>() > 0u
+    , "psql-massive-sync-pacing-slack-factor option value ${v} is less than 1"
+    , ("v", options["psql-massive-sync-pacing-slack-factor"].as<uint32_t>() )
   );
 
   transaction_controllers::set_recovery_wait( std::chrono::seconds( options["psql-recovery-wait"].as<uint32_t>() ) );
@@ -1104,6 +1112,11 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
         , std::chrono::seconds( options["psql-massive-sync-pacing-max-pause"].as<uint32_t>() )
         , options["psql-massive-sync-pacing-dense-ops-per-block"].as<uint32_t>()
         , options["psql-massive-sync-pacing-release-distance"].as<uint32_t>()
+        , pacing_rule::settings{
+              parse_pacing_mode( options["psql-massive-sync-pacing-mode"].as<std::string>() )
+            , std::chrono::seconds( options["psql-massive-sync-pacing-slack-window"].as<uint32_t>() )
+            , options["psql-massive-sync-pacing-slack-factor"].as<uint32_t>()
+          }
       }
     , operation_stage::settings{
           options["psql-operation-stage"].as<bool>()
