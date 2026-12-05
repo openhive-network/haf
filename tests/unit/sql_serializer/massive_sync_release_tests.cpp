@@ -53,4 +53,24 @@ BOOST_AUTO_TEST_CASE( the_target_is_read_at_each_check )
   BOOST_CHECK_EQUAL( release.reached_target( 2'500'000 ).value(), 3'500'000u );
 }
 
+BOOST_AUTO_TEST_CASE( a_replay_continued_as_a_p2p_sync_ends_at_the_network_head )
+{
+  // a block log 3M blocks behind the network head
+  BOOST_CHECK_EQUAL( massive_sync_release::replay_sync_end( 90'000'000, false, 93'000'000 ), 93'000'000u );
+  // a fresh block log, or a network head not estimated yet
+  BOOST_CHECK_EQUAL( massive_sync_release::replay_sync_end( 93'000'000, false, 92'999'990 ), 93'000'000u );
+  BOOST_CHECK_EQUAL( massive_sync_release::replay_sync_end( 93'000'000, false, 0 ), 93'000'000u );
+
+  const massive_sync_release release( 2'000'000, []{ return massive_sync_release::replay_sync_end( 90'000'000, false, 93'000'000 ); } );
+  BOOST_CHECK( !release.reached_target( 88'000'000 ).has_value() );
+  BOOST_CHECK( !release.reached_target( 90'000'000 ).has_value() );
+  BOOST_CHECK_EQUAL( release.reached_target( 91'000'000 ).value(), 93'000'000u );
+}
+
+BOOST_AUTO_TEST_CASE( a_replay_that_ends_the_sync_ends_at_its_last_block )
+{
+  // a stop block, or hived exits before the sync
+  BOOST_CHECK_EQUAL( massive_sync_release::replay_sync_end( 5'000'000, true, 93'000'000 ), 5'000'000u );
+}
+
 BOOST_AUTO_TEST_SUITE_END()
