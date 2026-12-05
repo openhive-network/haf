@@ -36,7 +36,7 @@ def generate_break(node: tt.ApiNode, identifier: int):
 
     while break_cnt < break_limit:
         node.wait_number_of_blocks(1)
-        break_cnt += 1
+        break_cnt = get_irreversible_block(node)
     return f'[break {identifier}] Breaking activated...'
 
 def haf_app_processor(before_kill_time_min: int, before_kill_time_max: int, identifier: int):
@@ -98,6 +98,7 @@ def trx_creator(wallet: tt.Wallet, identifier: int, start_memo: int, last_memo: 
     return f'[break {identifier}] Creating transactions finished...'
 
 #Some information in: https://gitlab.syncad.com/hive/haf/-/issues/118
+@pytest.mark.timeout(900)
 def test_many_forks_many_ops_db(prepared_networks_and_database_17_3):
     loguru.logger.enable("helpy")
     global break_cnt
