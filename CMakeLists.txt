@@ -61,13 +61,6 @@ if( "${CMAKE_GENERATOR}" STREQUAL "Ninja" )
     ENABLE_NINJA_COLORFUL_OUTPUT()
 endif()
 
-# hive's shared-library variant still looks up the static OpenSSL, and where its libcrypto.a needs zlib (as Ubuntu's
-# does) FindOpenSSL caches the static zlib, which the shared fc then links and cannot (it is not position independent).
-# The shared zlib, found first, is the one both get.
-IF( HIVE_BUILD_SHARED_LIBS )
-  FIND_LIBRARY( ZLIB_LIBRARY_RELEASE NAMES libz.so )
-ENDIF()
-
 # Before hive, whose libraries read their revisions through the same functions.
 INCLUDE( git_export_revision )
 
