@@ -481,9 +481,13 @@ reorder one at a time, gets one for every 8 threads beyond the first 8, at most 
 workers to the other tables (2 on 32 threads with 16 workers, 4 per build). The other tables get none, because
 their index builds already run alongside each other. A table's plain indexes are built in
 `hive.index_restore_order(table, command)`, longest first by estimate: those that read the operation body,
-then those of every row, then the partial ones. Within each, the indexes of one predicate are built one after
-another, so that the sessions build them at once and their scans of the table are shared
-(`synchronize_seqscans`). The restore logs the order it chose (`Index build order of ...`), and every session,
+then those of every row, then the partial ones. Within each, a group of indexes named after one of them
+(`hive.index_restore_group`, e.g. `hive_operations_comment_search_permlink` with its `..._author` and
+`..._parent_author`) is built one index after another, so that the sessions build them at once and share their
+scans of the table (`synchronize_seqscans`): the group of the most estimated work first, and in it the index of
+the most. The estimate (`hive.index_restore_cost`) is the operation types the predicate lists times the
+references to the operation body, read from the command as stored, in any case. The restore logs the order it
+chose with each index's class, group and costs (`Index build order of ...`), and every session,
 the restore's and each helper's, logs the start and the end of each build it runs, tagged with the session
 (`Index restore of hafd.operations (helper 2): ...`). The setting
 `hive.index_restore_helpers`, e.g. `ALTER DATABASE haf_block_log SET hive.index_restore_helpers = '2';`,
@@ -503,7 +507,7 @@ so set it for the database or role, e.g.
 starts the other tables' restores once the restore of `hafd.account_operations` has taken its lock.
 Once every range is sorted and until the copy-back commits (`hive.is_account_operations_copyback_running()`),
 the reorder's connections are idle while the copy-back streams the ranges back in one connection. Then each
-other table may also build up to `hive.index_builds_beside_account_operations_copyback` partial indexes at
+other table starts at most one build on those slots, `hafd.operations` too (none with `'0'`), and may also build up to `hive.index_builds_beside_account_operations_copyback` partial indexes at
 once beside the builds the cap allows, 0 by default. The copy-back is one stream that bounds the restore, and
 builds beside it compete for its disks: two partial builds beside it made it a fifth slower, so set it, for
 the database or role, only where the disks have room to spare.
