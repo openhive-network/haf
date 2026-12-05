@@ -35,6 +35,30 @@ BEGIN
 END;
 $BODY$;
 
+-- Stores hive.get_current_stage as the current stage of _contexts, logging STATE_CHANGED for each
+-- context whose stage changes. Returns whether any changed.
+CREATE OR REPLACE FUNCTION hive.update_current_stages( _contexts hive.contexts_group )
+RETURNS BOOLEAN
+LANGUAGE 'plpgsql'
+VOLATILE
+AS
+$body$
+DECLARE
+    __changed INTEGER;
+BEGIN
+    WITH updated_fun AS (
+        UPDATE hafd.contexts ctx
+        SET loop.current_stage = stages.stage
+        FROM hive.get_current_stage(_contexts) as stages
+        WHERE ctx.name = stages.context
+        AND ( (ctx.loop).current_stage != stages.stage OR (ctx.loop).current_stage IS NULL)
+        RETURNING hive.log_context( ctx.name, 'STATE_CHANGED'::hafd.context_event )
+    ) SELECT COUNT(*) INTO __changed FROM updated_fun; -- workaround for forbidden PERFORM with CTE UPDATE
+
+    RETURN __changed > 0;
+END;
+$body$;
+
 CREATE OR REPLACE FUNCTION hive.analyze_stages(
       _contexts hive.contexts_group
     , _blocks_range hive.blocks_range
@@ -47,16 +71,8 @@ AS
 $body$
 DECLARE
     __number_of_blocks_to_sync INTEGER := (_blocks_range.last_block - _blocks_range.first_block);
-    __placeholder BOOL;
 BEGIN
-    WITH updated_fun AS (
-        UPDATE hafd.contexts ctx
-        SET loop.current_stage = stages.stage
-        FROM hive.get_current_stage(_contexts) as stages
-        WHERE ctx.name = stages.context
-        AND ( (ctx.loop).current_stage != stages.stage OR (ctx.loop).current_stage IS NULL)
-        RETURNING hive.log_context( ctx.name, 'STATE_CHANGED'::hafd.context_event )
-    ) SELECT True INTO __placeholder; -- workaround for forbidden PERFORM with CTE UPDATE
+    PERFORM hive.update_current_stages( _contexts );
 
 
     -- now is time to find number of blocks in one batch to process
@@ -92,6 +108,31 @@ BEGIN
        OR _lead_context_state.end_block_range <= _lead_context_state.current_batch_end
           -- distance to head block grew instead become smaller
        OR _lead_context_state.last_analyze_distance_to_head_block < ( _current_head_block - _lead_context_state.current_batch_end );
+END;
+$body$;
+
+-- Called by hive.app_next_iteration when hive.app_next_block has no block for _contexts. The stage
+-- is otherwise selected only when a block arrives, so a context whose last analysis ran while hived
+-- replayed (its distance then measured to the estimated hive head) would keep that stage at a head
+-- that no longer moves, as after a replay to a stop block. Once HAF is LIVE and the lead context
+-- has reached HAF's consistent head, the stage is selected again and the attachment follows it.
+-- A context held below the head (a dependency, the operation stage hold) is left as it is.
+CREATE OR REPLACE FUNCTION hive.update_stages_at_head( _contexts hive.contexts_group, _sync_state hafd.sync_state )
+RETURNS void
+LANGUAGE 'plpgsql'
+VOLATILE
+AS
+$body$
+BEGIN
+    IF _sync_state IS DISTINCT FROM 'LIVE'
+       OR hive.app_get_current_block_num( _contexts[ 1 ] ) < COALESCE( hive.get_irreversible_head_block(), 0 )
+    THEN
+        RETURN;
+    END IF;
+
+    IF hive.update_current_stages( _contexts ) THEN
+        PERFORM hive.update_attachment( _contexts );
+    END IF;
 END;
 $body$;
 
@@ -456,6 +497,7 @@ BEGIN
             -- no block yet: a row of NULLs, not NULL, as when hive.app_next_block returned
             -- NULL into it; clients reading the OUT value expect (,)
             _blocks_range := ROW( NULL, NULL )::hive.blocks_range;
+            PERFORM hive.update_stages_at_head( _contexts, __hive_sync_state );
             IF _wait THEN
                 IF __had_prior_xact THEN
                     COMMIT;
@@ -469,6 +511,7 @@ BEGIN
         END IF;
         IF _blocks_range IS NULL
         THEN
+            PERFORM hive.update_stages_at_head( _contexts, __hive_sync_state );
             RETURN;
         END IF;
 
