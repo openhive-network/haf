@@ -36,7 +36,7 @@ same-SHA flake detection) and `honor_quarantine: true`: a failing test listed in
 |---|---|
 | `hfm-smoke` | the functional tests under `hive_fork_manager/context_rewind/` and `hive_fork_manager/app_api/` (200) |
 | `hfm-functional` | every `hive_fork_manager` and `query_supervisor` functional test ctest registers (441) and `hive_fork_manager/test_update_script`; `RUN_SERIAL` tests run alone after the rest, `test_update_script` last |
-| `cxx-scope` | a skipped case naming the candidate's changed C++/CMake/`hive` files other than libhfm's (`src/hive_fork_manager/shared_lib/`) and libquery_supervisor's (`src/query_supervisor/`), which these checks do not verify |
+| `cxx-scope` | a skipped case naming the candidate's changed C++/CMake/`hive` files other than libhfm's (`src/hive_fork_manager/shared_lib/`) and libquery_supervisor's (`src/query_supervisor/`), which these checks do not verify (the `haf_system` suite runs every system test on a hived built from them: *The candidate's hived*) |
 
 How the functional tests run (`.aidev/hfm-functional.sh`): inside the HAF image, as the
 maintenance script of `/home/hived/docker_entrypoint.sh` (which starts PostgreSQL), the
@@ -103,7 +103,7 @@ aidev test run --slot full --suite hfm_functional -- --rerun hfm-functional::hiv
 | canary | hfm-functional, cxx-scope |
 | baseline | hfm-functional |
 
-Not covered yet: hived's C++ build (only libhfm and libquery_supervisor are built), the C++ unit tests, `test.functional.update.*` (each functional
+Not covered yet: hived's mainnet build (the source image builds libhfm and libquery_supervisor for the mainnet, and libhfm, hived and its tools for the testnet the system tests run), the C++ unit tests, `test.functional.update.*` (each functional
 test re-run on a database updated by the generator; CI runs them on develop and master only), replay, forking and application tests, the system
 tests no change selects (and all of them on `canary` and `baseline`), and shellcheck (`scripts/` has 8 error-severity findings today). They stay in
 GitLab CI.
@@ -135,7 +135,8 @@ not a red.
 |---|---|
 | `tests/integration/system/haf/test_<x>.py` (still present) | that module |
 | `scripts/dump_instance.sh`, `scripts/load_instance.sh`, `scripts/dump_load_common.sh` | `test_dump_load_instance_scripts.py` |
-| any other path under `tests/integration/system/haf/` or `tests/integration/haf-local-tools/`, `tests/integration/conftest.py` (the fixtures every system test uses), `tests/integration/pytest.ini` (the suite's per-test timeout and `mirrornet` marker), `src/hive_fork_manager/hived_api.sql`, `src/sql_serializer/`, `src/hive_fork_manager/shared_lib/` or the `hive` submodule pointer (the candidate libhfm is built from both), or the suite's own files (`.aidev/haf-system-select.sh`, `haf-system.sh`, `run-haf-system.sh`, `haf-system-tests.txt`, `system_test_cases.py`, `install-candidate-hfm.sh`, `runtime/Dockerfile.system`, and the libhfm hand-over: `fetch-candidate-libhfm.sh`, `run-checks.sh`, `runtime/Dockerfile.source`) | the core modules in `.aidev/haf-system-tests.txt` (about 5 minutes, 4 at a time; `HAF_SYSTEM_JOBS`) |
+| what hived and its tools are compiled from (`hived_inputs` in `.aidev/haf-system-change.sh`): C++ and CMake under `src/` (`sql_serializer`, `filter_utils`, `shared_lib`, …), the top-level `CMakeLists.txt`, `cmake/`, `common_includes/`, the `hive` submodule pointer | every module (`test_*.py`), on the testnet hived built from the candidate (*The candidate's hived*), as CI's `haf_system_tests` runs them all: any of them may see what a change to hived does to the database (#585's pacing change broke only `test_operation_stage.py`) |
+| any other path under `tests/integration/system/haf/` or `tests/integration/haf-local-tools/`, `tests/integration/conftest.py` (the fixtures every system test uses), `tests/integration/pytest.ini` (the suite's per-test timeout and `mirrornet` marker), `src/hive_fork_manager/hived_api.sql`, the rest of `src/sql_serializer/` and `src/hive_fork_manager/shared_lib/`, or the suite's own files (`.aidev/haf-system-select.sh`, `haf-system-change.sh`, `haf-system.sh`, `run-haf-system.sh`, `haf-system-tests.txt`, `system_test_cases.py`, `install-candidate-hfm.sh`, `runtime/Dockerfile.system`, and the libhfm and hived hand-over: `prepare-haf-system.sh`, `fetch-candidate-libhfm.sh`, `fetch-candidate-hived.sh`, `source-images.sh`, `run-checks.sh`, `runtime/Dockerfile.source`) | the core modules in `.aidev/haf-system-tests.txt` (about 5 minutes, 4 at a time; `HAF_SYSTEM_JOBS`) |
 | none of these | none: the select exits 77 and the suite is reported skipped, its reason `the change touches none of …` |
 | unknown (no changed-files list or base ref, e.g. a by-hand run) | the core modules |
 
@@ -163,7 +164,8 @@ fetch or build the library itself. Two things put it there:
 
 - `run-checks.sh` copies it whenever it runs in that image, so in the `full` slot
   the `hfm_functional` suite, which runs first, hands it over;
-- `.aidev/fetch-candidate-libhfm.sh`, the suite's `prepare` step, which aidev runs
+- `.aidev/fetch-candidate-libhfm.sh`, part of the suite's `prepare` step
+  (`.aidev/prepare-haf-system.sh`), which aidev runs
   on the host before the suite both in the `full` slot and in a run of the suite on
   its own (`--suite haf_system`). When `hfm_functional` already left the library,
   it does nothing. Otherwise it covers both runtime-image cases:
@@ -210,6 +212,49 @@ such library says so before the suite starts instead of failing it on symbols. `
 never quarantined: pardoning it would hide that the candidate's SQL was tested
 against a library that lacks its functions.
 
+**The candidate's hived.** The system tests drive a testnet hived, whose
+`sql_serializer` is HAF's C++, so a change to it is only tested on a hived built from
+the candidate. A change touching hived's compiled inputs (`hived_inputs` in
+`.aidev/haf-system-change.sh`: C++ and CMake under `src/`, the top-level
+`CMakeLists.txt`, `cmake/`, `common_includes/`, the `hive` submodule) runs every system
+test on the testnet `hived`, `cli_wallet`, `get_dev_key`, `compress_block_log`,
+`block_log_util` and `op_body_filter` built from the candidate; any other change runs
+them on the suite image's pinned ones, and nothing is built for the suite.
+
+They are built once per source commit, by the image AIDEV already builds from the
+tree (`runtime/Dockerfile.source`, *The test runtime image*), in the testnet build tree
+its testnet libhfm comes from, and kept in `/home/hived/aidev/testnet-hived/bin/` with
+`sources.sha256`, the hash of the sources they were built from (every file of
+`CMakeLists.txt`, `cmake/`, `common_includes/`, `src/` and `hive/` but `*.sql` and
+`*.md`, which aidev's `source_image.exclude` leaves out, so a tree reusing a source
+commit's image has its hash). They reach the suite as the libhfm does, in
+`test-results/testnet-hived/`: `run-checks.sh` copies them in the `full` slot's
+`hfm_functional` suite, unless the change touches none of hived's inputs; otherwise
+`.aidev/fetch-candidate-hived.sh`, the other half of the suite's `prepare` step,
+copies them on the host out of the closest local `aidev-runtime/haf-source` image of
+HEAD or an ancestor whose hash is the tree's, without pulling. A change to hived's
+inputs with no such build fails that step, naming what it tried, so the suite does not
+run (a `prepare_failure` no-verdict) rather than test the change on a hived that is
+not its own. `run-haf-system.sh` checks the hash again inside the suite: a missing or
+foreign build there is the failing case `haf-system/hived-candidate`, and no test runs.
+An unknown change (no changed-files list or base ref) runs the candidate's build when
+it is there and matches, else the pinned hived.
+
+Which hived ran is in every report: a passing `haf-system/hived-candidate` (the image
+and commit it came from, and its sources hash) or `haf-system/hived-pinned` (the suite
+image and the pinned hived's `--version`), its message the case's `system-out`, also
+written to `test-results/haf-system/hived` and printed as `== hived: …`.
+
+Why it is done this way: aidev has no per-suite "image built from the candidate" — a
+suite's `image:` is a digest pin a candidate cannot move in its own gate — but it
+already builds `Dockerfile.source` once per source commit (under its 3600 s build
+bound, reused by every suite and attempt of that commit), and the suite already takes
+the candidate's testnet libhfm from it. Building hived there keeps one build per
+candidate; selecting on the change keeps test-only and docs-only candidates on the
+pinned image, as before. The cost is that every source-commit build also compiles the
+testnet hived, which a compiler-cache mount (sccache or ccache, whichever the toolchain
+has) keeps to the changed files on a host that built an earlier commit.
+
 **Reports.** `test-results/haf-system/junit.xml`: one case per test, its id
 `haf-system::<module>.py::<test>[<param>]` (pytest's node id under the suite's name),
 so `known_failures.txt` can pardon one (`honor_quarantine`) and the flake layers
@@ -217,7 +262,8 @@ re-run one by node id (`rerun:`, `run-haf-system.sh --rerun <id>...`, reporting 
 `test-results/haf-system/rerun/<n>/`). A failed setup is one failing case of its own:
 `haf-system/environment` (the image's venv was built from another `poetry.lock`),
 `haf-system/libhfm-symbols` (the candidate's SQL declares a C function the image's
-libhfm lacks), `haf-system/install` or `haf-system/setup_db`; a run that failed with no
+libhfm lacks), `haf-system/hived-candidate` (no testnet hived built from the candidate's
+hived inputs reached the suite), `haf-system/install` or `haf-system/setup_db`; a run that failed with no
 failing test recorded is `haf-system/run`. test_tools' node directories
 (`generated_during_<module>/`) are moved into `test-results/haf-system/generated/`,
 kept with a failing run's artifacts. To run one test (the suite's `prepare` step
@@ -236,10 +282,10 @@ af18c3a1's #433 clean-exit fix, #468 lite-mode fix, #482 hafd.contexts compactor
 `tests/integration/haf-local-tools`' locked dependencies (`poetry install --no-root`).
 AIDEV runs a suite container with no network, so nothing is installed at run time,
 unlike CI's `run_haf_system_tests.sh`; `haf_local_tools` itself is imported from the
-candidate's tree. hived is the image's: a candidate's C++ change to
-`src/sql_serializer/` selects the core tests but runs them under the pinned hived
-(`cxx-scope` names it); libhfm is the candidate's when it reaches the suite (*The
-candidate's libhfm*). Re-pin the image when its hived should follow develop, and rebuild it
+candidate's tree. Its hived and tools run for every change but one to hived's
+compiled inputs, which runs the candidate's (*The candidate's hived*); libhfm is the
+candidate's when it reaches the suite (*The candidate's libhfm*). Re-pin the image when
+its hived should follow develop (test-only changes keep running it), and rebuild it
 **in the same commit** as any change to haf-local-tools' `pyproject.toml` or
 `poetry.lock` (until then the suite fails as `haf-system/environment`):
 
@@ -285,8 +331,10 @@ image with both libraries overwritten in place, keeping the base's file names so
 the base's extension files still load them, and its entrypoint cleared. hived and
 the rest of the image stay the pinned base's. libhfm is also built for the testnet
 (`BUILD_HIVE_TESTNET=ON`) and kept in `/home/hived/aidev/testnet-libhfm/` with the
-hash of its `shared_lib` sources, for the haf-system suite (*The candidate's libhfm*);
-the testnet image has the same Ubuntu, PostgreSQL and boost as the base.
+hash of its `shared_lib` sources, for the haf-system suite (*The candidate's libhfm*),
+and so are the testnet hived and the tools the system tests drive, in
+`/home/hived/aidev/testnet-hived/` (*The candidate's hived*); the testnet image has the
+same Ubuntu, PostgreSQL and boost as the base.
 
 Because the image is reused by source commit, the recipe reads only source paths:
 `CMakeLists.txt`, `cmake/`, `common_includes/`, `src/`, `hive/` and the two
@@ -308,7 +356,10 @@ with both `FROM` images already pulled, 177 s with no layer cache (84 s for
 compile; 1 s when nothing changed. A host that has neither image first pulls the
 3.6 GB toolchain image and the pinned base. Those times predate the testnet libhfm,
 whose configure and compile (libhfm with hive_protocol and fc) come on top and were
-not timed separately.
+not timed separately. The testnet hived and tools come on top of that: on steem-11
+at a load of about 21, with the earlier layers cached and an empty compiler cache,
+their step took 500 s (887 ninja steps, RocksDB included) and the whole build 504 s;
+the binaries add about 450 MB to the image.
 
 To build it by hand:
 

@@ -24,6 +24,14 @@
 # is not built from the candidate, so .aidev/run-checks.sh hands this one to it
 # through the workspace (.aidev/README.md, The haf-system suite). The testnet
 # image has the same Ubuntu, PostgreSQL and boost as the base.
+#
+# The same testnet build also makes hived and the tools the system tests drive
+# (cli_wallet, get_dev_key, compress_block_log, block_log_util, op_body_filter),
+# kept in /home/hived/aidev/testnet-hived/bin/ with the hash of the sources they
+# were built from: a haf_system run for a change to hived's compiled inputs runs
+# them instead of its image's (.aidev/README.md, The candidate's hived). Their
+# compiler cache is a BuildKit cache mount, so a later source commit on the same
+# host recompiles only what changed.
 ARG BASE_IMAGE
 
 FROM registry.gitlab.syncad.com/hive/common-ci-configuration/ci-base-image-ubuntu@sha256:febc0ed876e69369891a8d567494d78f292c7cc2ba88ae733e2e9c30b14deb79 AS builder
@@ -44,6 +52,13 @@ COPY --chown=hived:users cmake/ cmake/
 COPY --chown=hived:users common_includes/ common_includes/
 COPY --chown=hived:users src/ src/
 COPY --chown=hived:users hive/ hive/
+
+# The same hash .aidev/haf-system-change.sh (hived_sources_hash) takes of the checkout, before
+# anything below writes into the sources.
+RUN mkdir -p /home/hived/out/testnet-hived \
+    && find CMakeLists.txt cmake common_includes src hive \( -name .git -o -name __pycache__ \) -prune \
+        -o -type f ! -name '*.sql' ! -name '*.md' -print0 \
+        | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1 > /home/hived/out/testnet-hived/sources.sha256
 
 # The submodules' .git files name directories outside the context, but fc, hive
 # and hive's vendor CMake read a git HEAD (and fc its timestamp) at configure time:
@@ -83,6 +98,19 @@ RUN cmake -S . -B /home/hived/build-testnet -GNinja -DCMAKE_BUILD_TYPE=Release -
     && find src/hive_fork_manager/shared_lib -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1 \
         > /home/hived/out/testnet/shared_lib.sha256
 
+# The cache mount is owned by the builder's hived user (uid 1000, group users).
+RUN --mount=type=cache,id=haf-source-testnet-compiler-cache,target=/home/hived/compiler-cache,uid=1000,gid=100 \
+    export SCCACHE_DIR=/home/hived/compiler-cache/sccache CCACHE_DIR=/home/hived/compiler-cache/ccache \
+    && programs=(hived cli_wallet get_dev_key compress_block_log block_log_util op_body_filter) \
+    && ninja -C /home/hived/build-testnet -j "$(nproc)" "${programs[@]}" \
+    && mkdir -p /home/hived/out/testnet-hived/bin \
+    && for program in "${programs[@]}"; do \
+        built="$(find /home/hived/build-testnet -type f -name "$program" -perm -u+x)" \
+        && [ -n "$built" ] && [ "$(wc -l <<< "$built")" -eq 1 ] \
+        || { echo "expected one $program in the testnet build, found: ${built:-none}"; exit 1; }; \
+        cp "$built" /home/hived/out/testnet-hived/bin/ || exit 1; \
+    done
+
 FROM ${BASE_IMAGE}
 
 RUN --mount=from=builder,source=/home/hived/out,target=/tmp/candidate-libs \
@@ -92,7 +120,10 @@ RUN --mount=from=builder,source=/home/hived/out,target=/tmp/candidate-libs \
     sudo -n install -m 755 -o hived -g users /tmp/candidate-libs/libhfm.so "${base_so[0]}"; \
     sudo -n install -m 755 -o hived -g users /tmp/candidate-libs/libquery_supervisor.so "$libdir/libquery_supervisor.so"; \
     install -d /home/hived/aidev/testnet-libhfm; \
-    install -m 644 /tmp/candidate-libs/testnet/libhfm.so /tmp/candidate-libs/testnet/shared_lib.sha256 /home/hived/aidev/testnet-libhfm/
+    install -m 644 /tmp/candidate-libs/testnet/libhfm.so /tmp/candidate-libs/testnet/shared_lib.sha256 /home/hived/aidev/testnet-libhfm/; \
+    install -d /home/hived/aidev/testnet-hived/bin; \
+    install -m 755 /tmp/candidate-libs/testnet-hived/bin/* /home/hived/aidev/testnet-hived/bin/; \
+    install -m 644 /tmp/candidate-libs/testnet-hived/sources.sha256 /home/hived/aidev/testnet-hived/
 
 ENTRYPOINT []
 CMD ["bash"]
