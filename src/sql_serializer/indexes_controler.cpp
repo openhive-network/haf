@@ -900,6 +900,19 @@ void start_missing_index_builds(pqxx::connection& conn, pqxx::nontransaction& tx
   }
 }
 
+void recluster_account_operations_partitions(pqxx::connection& conn, pqxx::nontransaction& tx, account_operations_recluster& recluster)
+{
+  try
+  {
+    recluster.poll(tx);
+  }
+  catch (const std::exception& e)
+  {
+    rethrow_if_connection_lost(conn, e);
+    elog("Error while checking the partitions of hafd.account_operations to re-cluster: ${e}", ("e", e.what()));
+  }
+}
+
 }
 
 massive_index_policy parse_massive_index_policy( const std::string& name )
@@ -923,12 +936,13 @@ const char* to_string( massive_index_policy policy )
   throw std::invalid_argument( "Unknown massive index policy" );
 }
 
-indexes_controler::indexes_controler( std::string db_url, uint32_t psql_index_threshold, uint32_t monitor_retry_budget_seconds, massive_index_policy index_policy, index_build_deferral build_deferral, appbase::application& app )
+indexes_controler::indexes_controler( std::string db_url, uint32_t psql_index_threshold, uint32_t monitor_retry_budget_seconds, massive_index_policy index_policy, index_build_deferral build_deferral, account_operations_recluster_settings recluster_settings, appbase::application& app )
 : _db_url( std::move(db_url) )
 , _psql_index_threshold( psql_index_threshold )
 , _monitor_retry_budget_seconds( monitor_retry_budget_seconds )
 , _index_policy( index_policy )
 , _build_deferral( build_deferral )
+, _recluster_settings( recluster_settings )
 // Index builds and vacuums of the haf_monitor thread run as haf_maintainer, a superuser, whose
 // queries only a superuser may cancel.
 , _interruptor(db_url_with_hived_app_as_haf_maintainer(_db_url), app)
@@ -1207,6 +1221,7 @@ void indexes_controler::poll_and_create_indexes()
   const fc::microseconds retry_budget = fc::seconds(_monitor_retry_budget_seconds);
   index_build_threads builds;
   index_build_deferral_log deferral_log;
+  account_operations_recluster recluster(db_url, _recluster_settings);
   std::unique_ptr<pqxx::connection> conn;
   bool interrupted_builds_reset = false;
   std::optional<fc::time_point> failing_since;
@@ -1229,6 +1244,7 @@ void indexes_controler::poll_and_create_indexes()
         reset_indexes_of_lost_builds(*conn, tx, builds);
         process_vacuum_requests(*conn, tx);
         start_missing_index_builds(*conn, tx, builds, db_url, _build_deferral, deferral_log);
+        recluster_account_operations_partitions(*conn, tx, recluster);
       }
 
       if (failing_since)

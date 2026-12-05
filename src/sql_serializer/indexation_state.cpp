@@ -186,6 +186,7 @@ indexation_state::indexation_state(
   , uint32_t index_monitor_retry_budget_seconds
   , massive_index_policy index_policy
   , index_build_deferral build_deferral
+  , account_operations_recluster_settings recluster_settings
   , massive_sync_vacuum::settings vacuum_settings
   , massive_sync_pacing::settings pacing_settings
 )
@@ -205,7 +206,7 @@ indexation_state::indexation_state(
   , _massive_sync_vacuum( vacuum_settings )
   , _massive_sync_pacing( pacing_settings )
   , _irreversible_block_num( NO_IRREVERSIBLE_BLOCK )
-  , _indexes_controler( db_url, psql_index_threshold, index_monitor_retry_budget_seconds, index_policy, build_deferral, app )
+  , _indexes_controler( db_url, psql_index_threshold, index_monitor_retry_budget_seconds, index_policy, build_deferral, recluster_settings, app )
   , _write_ahead_log{write_ahead_log}
 {
   FC_ASSERT( _psql_first_block >= 1, "psql-first-block=${v} < 1", ("v", _psql_first_block) );
