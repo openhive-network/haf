@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Puts the candidate's testnet libhfm into test-results/testnet-libhfm/, where
 # .aidev/haf-system.sh installs it from, when hfm_functional has not run in this
-# workspace (.aidev/README.md, The candidate's libhfm). It is the `haf_system`
-# suite's `prepare` step (.aidev/project.yaml): aidev runs it on the host, where
+# workspace (.aidev/README.md, The candidate's libhfm). It is part of the
+# `haf_system` suite's `prepare` step (.aidev/prepare-haf-system.sh): aidev runs it on the host, where
 # docker and the registry are, before the suite, whose container has no network
 # and no docker, both in the `full` slot and in a run of the suite on its own. It
 # can also be run by hand the same way.
@@ -45,6 +45,8 @@ image_dir=/home/hived/aidev/testnet-libhfm
 ci_repository="${HFM_FETCH_CI_REPOSITORY:-registry.gitlab.syncad.com/hive/haf/testnet}"
 max_images="${HFM_FETCH_MAX_IMAGES:-5}"
 say() { echo "fetch-candidate-libhfm: $*" >&2; }
+# shellcheck source=.aidev/source-images.sh
+source .aidev/source-images.sh
 
 # the same hash .aidev/runtime/Dockerfile.source and .aidev/install-candidate-hfm.sh take
 sources="$(find "$shared_lib" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
@@ -70,29 +72,6 @@ hand_over() {
     exit 0
 }
 
-# copy_out IMAGE PATH: copies PATH out of the local IMAGE to $work/out
-copy_out() {
-    local container
-    rm -rf "$work/out"
-    container="$(docker create --pull never "$1" true 2>/dev/null)" || return 1
-    docker cp -q "$container:$2" "$work/out" > /dev/null 2>&1
-    docker rm "$container" > /dev/null 2>&1
-    [ -e "$work/out" ]
-}
-
-# "<commits from HEAD> <image id> <repository:tag>" for each local source image of an ancestor of HEAD
-local_candidates() {
-    local ref id commit distance
-    docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>/dev/null \
-        | grep -E '/aidev-runtime/haf-source:[0-9a-f]+-[0-9a-f]+ ' \
-        | while read -r ref id; do
-            commit="${ref##*:}"; commit="${commit%%-*}"
-            git merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
-            distance="$(git rev-list --count "$commit..HEAD" 2>/dev/null)" || continue
-            printf '%s %s %s\n' "$distance" "$id" "$ref"
-        done | sort -n -k1,1 -s
-}
-
 tried=0
 declare -A seen=()
 while read -r _ id ref; do
@@ -100,10 +79,10 @@ while read -r _ id ref; do
     seen[$id]=1
     [ "$tried" -lt "$max_images" ] || break
     tried=$((tried + 1))
-    copy_out "$ref" "$image_dir" && [ -f "$work/out/libhfm.so" ] \
+    copy_out "$ref" "$image_dir" "$work/out" && [ -f "$work/out/libhfm.so" ] \
         && [ "$sources" = "$(cat "$work/out/shared_lib.sha256" 2>/dev/null)" ] || continue
     hand_over "$work/out/libhfm.so" "$ref"
-done < <(local_candidates)
+done < <(local_source_images)
 if [ "$tried" -eq 0 ]; then
     local_result="no local aidev-runtime/haf-source:<commit>-<recipe> image of HEAD or an ancestor"
 else
@@ -143,7 +122,7 @@ try_ci_image() {
     libs="$(docker run --rm --pull never --network none --entrypoint /bin/sh "$ref" \
         -c 'ls /usr/lib/postgresql/*/lib/libhfm-*.so' 2>/dev/null)"
     [ "$(printf '%s\n' "$libs" | grep -c .)" -eq 1 ] || { echo "no single libhfm-*.so: ${libs:-none}"; return 1; }
-    copy_out "$ref" "$libs" && [ -f "$work/out" ] || { echo "could not copy $libs out of it"; return 1; }
+    copy_out "$ref" "$libs" "$work/out" && [ -f "$work/out" ] || { echo "could not copy $libs out of it"; return 1; }
     echo "${revision:-an unlabelled commit}"
 }
 

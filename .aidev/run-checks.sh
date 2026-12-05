@@ -174,6 +174,22 @@ if [ -f "$testnet_libhfm/libhfm.so" ]; then
         && cp "$testnet_libhfm/libhfm.so" "$testnet_libhfm/shared_lib.sha256" test-results/testnet-libhfm/ \
         || echo "could not hand the candidate's testnet libhfm to the haf_system suite: it will run the image's own" >&2
 fi
+# Its testnet hived and tools too, in the `full` slot (the only one running haf_system), unless the change
+# touches none of their compiled inputs, when haf_system runs its image's own (.aidev/haf-system-change.sh).
+testnet_hived=/home/hived/aidev/testnet-hived
+if [ "$suite" = full ] && [ -x "$testnet_hived/bin/hived" ]; then
+    # shellcheck source=.aidev/haf-system-change.sh
+    source .aidev/haf-system-change.sh
+    change=0; hived_change || change=$?
+    if [ "$change" -ne 1 ]; then
+        rm -rf test-results/testnet-hived
+        mkdir -p test-results/testnet-hived \
+            && cp -r "$testnet_hived/bin" "$testnet_hived/sources.sha256" test-results/testnet-hived/ \
+            && echo "the runtime image .aidev/runtime/Dockerfile.source built from this tree ($(git rev-parse HEAD 2>/dev/null || echo 'commit unknown'))" \
+                > test-results/testnet-hived/origin \
+            || echo "could not hand the candidate's testnet hived to the haf_system suite" >&2
+    fi
+fi
 
 declare -A step_filter=(
     [hfm-smoke]='^hive_fork_manager/(context_rewind|app_api)/'

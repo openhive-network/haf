@@ -68,7 +68,8 @@ issues:
 # libhfm and libquery_supervisor are built from the tree's own sources
 # (environment.source_image); hived is the pinned base's, so `cxx-scope` reports a
 # candidate's other C++/CMake/hive changes as a skipped case. `full` also runs the
-# HAF system tests a change selects (below). Unbound for now: the C++ build and
+# HAF system tests a change selects (below), on a testnet hived built from the
+# candidate when the change touches hived's compiled inputs. Unbound for now: the C++ build and
 # unit tests, replay, forking and the rest of the system tests (CI keeps them), and `static`
 # (scripts/ has shellcheck errors today) and `system`, which AIDEV runs for no
 # project. See .aidev/README.md.
@@ -93,7 +94,10 @@ verification:
       ids: ["--rerun", "{ids}"]
   # `full` adds the HAF system tests a change to hived's side of HAF selects, in
   # their own testnet image (.aidev/run-haf-system.sh); for any other change that
-  # suite reports skipped by its `select`. Its ids are
+  # suite reports skipped by its `select`. A change to hived's compiled inputs runs
+  # every system test on the testnet hived the tree's source image builds
+  # (.aidev/runtime/Dockerfile.source), any other on the image's pinned hived; the
+  # suite's haf-system/hived-candidate or hived-pinned case names which. Its ids are
   # haf-system::<module>.py::<test>, re-run by node id. A slot with several suites
   # takes pass-through arguments only with `--suite`. See .aidev/README.md.
   full:
@@ -117,11 +121,13 @@ verification:
         image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:dcf041cc6f87f75dbc213ce94964f85430ac4c115a9a748904859112aebacaff"
         select: [".aidev/haf-system-select.sh"]
         # Its container has no network and no docker, so the host copies the
-        # candidate's testnet libhfm out of the tree's source image into
-        # test-results/testnet-libhfm/ first; a no-op once hfm_functional left it.
-        prepare: [".aidev/fetch-candidate-libhfm.sh"]
+        # candidate's testnet libhfm, and for a change to hived's compiled inputs its
+        # testnet hived, out of the tree's source image into test-results/ first; a
+        # no-op once hfm_functional left them.
+        prepare: [".aidev/prepare-haf-system.sh"]
         artifacts: ["test-results/haf-system/"]
-        timeout: 1800
+        # A change to hived's compiled inputs runs all 40 modules: 1523 s on steem-11 at a load of 30-38.
+        timeout: 3600
         honor_quarantine: true
         rerun:
           classify: true
