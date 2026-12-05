@@ -1261,14 +1261,23 @@ void indexes_controler::poll_and_create_indexes()
       if (!failing_since)
         failing_since = now;
       const fc::microseconds failing_for = now - *failing_since;
-      if (failing_for >= retry_budget)
+      // A server starting up or in crash recovery is waited for as long as hived's writers wait for it.
+      const fc::microseconds recovery_wait = fc::seconds(transaction_controllers::recovery_wait().count());
+      const bool recovering = recovery_wait.count() > 0 && transaction_controllers::is_database_recovering(e.what());
+      const fc::microseconds budget = recovering ? std::max(retry_budget, recovery_wait) : retry_budget;
+      const char* budget_option = recovering && recovery_wait > retry_budget ? "psql-recovery-wait" : "psql-index-monitor-retry-budget";
+      if (failing_for >= budget)
         throw std::runtime_error(
           "Index monitor could not use its database connection for " + std::to_string(failing_for.to_seconds()) +
-          " seconds, exhausting its retry budget of " + std::to_string(retry_budget.to_seconds()) +
-          " seconds (psql-index-monitor-retry-budget); last error: " + e.what());
+          " seconds, exhausting its retry budget of " + std::to_string(budget.to_seconds()) +
+          " seconds (" + budget_option + "); last error: " + e.what());
 
-      wlog("Index monitor has no usable database connection: ${e}. Reconnecting in ${d} seconds (failing for ${f} of ${b} seconds allowed).",
-        ("e", e.what())("d", reconnect_delay.to_seconds())("f", failing_for.to_seconds())("b", retry_budget.to_seconds()));
+      if (recovering)
+        wlog("Index monitor is waiting for PostgreSQL to finish starting up or recovering: ${e}. Reconnecting in ${d} seconds (failing for ${f} of ${b} seconds allowed by ${o}).",
+          ("e", e.what())("d", reconnect_delay.to_seconds())("f", failing_for.to_seconds())("b", budget.to_seconds())("o", budget_option));
+      else
+        wlog("Index monitor has no usable database connection: ${e}. Reconnecting in ${d} seconds (failing for ${f} of ${b} seconds allowed).",
+          ("e", e.what())("d", reconnect_delay.to_seconds())("f", failing_for.to_seconds())("b", budget.to_seconds()));
       connection_lost = true;
     }
 

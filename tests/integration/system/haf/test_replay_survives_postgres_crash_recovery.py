@@ -1,13 +1,14 @@
 # private-test-exempt: paths_to_executables from test_tools.__private locates the hived binary under test, as test_dump_load_instance_scripts.py does; test_tools exposes no public equivalent.
 import glob
 import os
+import re
 import signal
 import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Callable, Iterator, NamedTuple
 
 import pytest
 import sqlalchemy
@@ -15,10 +16,12 @@ from sqlalchemy import text
 from sqlalchemy.pool import NullPool
 from test_tools.__private import paths_to_executables
 
+import test_tools as tt
 
 from haf_local_tools.haf_node import HafNode
 from haf_local_tools.system.haf import (
     assert_are_blocks_sync_with_haf_db,
+    connect_nodes,
     create_and_run_init_node_with_retry,
     prepare_and_send_transactions,
 )
@@ -61,6 +64,7 @@ def hived_waits_out_recovery() -> bool:
 class PrivatePostgres(NamedTuple):
     url: str
     log: Path
+    data_dir: Path
 
 
 def postgres_bin_dir() -> Path:
@@ -137,7 +141,8 @@ def private_postgres(tmp_path: Path) -> Iterator[PrivatePostgres]:
         check=True,
         capture_output=True,
     )
-    options = f"-p {port} -k {tmp_path} -c listen_addresses=127.0.0.1 -c restart_after_crash=on"
+    # No checkpoint moves the redo point past the WAL a test writes to make its crash recovery last.
+    options = f"-p {port} -k {tmp_path} -c listen_addresses=127.0.0.1 -c restart_after_crash=on -c checkpoint_timeout=1h -c max_wal_size=4GB"
     log = tmp_path / "postgres.log"
     subprocess.run(
         [
@@ -157,7 +162,7 @@ def private_postgres(tmp_path: Path) -> Iterator[PrivatePostgres]:
     try:
         url = f"postgresql://postgres@127.0.0.1:{port}"
         create_haf_database(url)
-        yield PrivatePostgres(url, log)
+        yield PrivatePostgres(url, log, data_dir)
     finally:
         subprocess.run(
             [bin_dir / "pg_ctl", "--pgdata", data_dir, "--mode", "immediate", "stop"],
@@ -247,6 +252,229 @@ def test_replay_survives_postgres_crash_recovery(
     assert "Running again, from its start, a transaction" in log
     # a flush that fails is only logged here: the plugin notifications swallow its exception
     assert "Caught unexpected exception in plugin" not in log
+    assert "HAF is stopping synchronization" not in log
+    haf_node.close()
+
+    postgres_log = private_postgres.log.read_text(errors="replace")
+    assert f"(PID {app_pid}) was terminated by signal 9" in postgres_log
+    assert "all server processes terminated; reinitializing" in postgres_log
+
+
+# Below any crash recovery the test holds: only the recovery wait keeps the index monitor reconnecting.
+INDEX_MONITOR_RETRY_BUDGET_SECONDS = 1
+RECOVERY_TIMEOUT_SECONDS = 180
+APP_CONTEXT = "crash_app"
+APP_INDEX = "crash_app_blocks_signing_key_idx"
+# Enough WAL that replaying it outlasts the polling that pauses the recovery.
+FILLER_ROWS = 5_000_000
+INDEX_BUILD_WAITS_FOR_SNAPSHOT = (
+    "SELECT count(*) FROM pg_stat_activity "
+    f"WHERE query ILIKE 'CREATE INDEX CONCURRENTLY%{APP_INDEX}%' AND wait_event_type = 'Lock'"
+)
+MONITOR_WAITS_FOR_RECOVERY = re.compile(
+    r"Index monitor is waiting for PostgreSQL to finish starting up or recovering: .*\(failing for (\d+) of"
+)
+
+
+# test-tools' NodeConfig has no member for the option, so it goes to hived on the command line, as in
+# test_massive_sync_vacuum_span.py.
+_NodeArgumentsWithIndexMonitorRetryBudget = type(
+    "_NodeArgumentsWithIndexMonitorRetryBudget",
+    (tt.NodeArguments,),
+    {
+        "__annotations__": {"psql_index_monitor_retry_budget": str | None},
+        "psql_index_monitor_retry_budget": None,
+    },
+)
+
+
+def index_monitor_waits_out_recovery() -> bool:
+    """Whether the index monitor of the hived under test keeps reconnecting for psql-recovery-wait while PostgreSQL recovers."""
+    help_text = subprocess.run(
+        [paths_to_executables.get_path_of("hived"), "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return "keeps reconnecting for psql-recovery-wait" in " ".join(help_text.split())
+
+
+def wait_until(
+    condition: Callable[[], bool], what: str, timeout: float = RECOVERY_TIMEOUT_SECONDS
+) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, f"{what} within {timeout} seconds"
+        time.sleep(0.5)
+
+
+def postmaster_pid(data_dir: Path) -> int:
+    return int((data_dir / "postmaster.pid").read_text().splitlines()[0])
+
+
+def pause_crash_recovery(data_dir: Path) -> int:
+    """
+    Stops the startup process of the cluster's crash recovery with SIGSTOP, so PostgreSQL refuses connections as
+    recovering for as long as the test needs; returns its pid.
+    """
+    postmaster = postmaster_pid(data_dir)
+    children = Path(f"/proc/{postmaster}/task/{postmaster}/children")
+    deadline = time.monotonic() + RECOVERY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        for pid in children.read_text().split():
+            try:
+                command = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except FileNotFoundError:
+                continue
+            if command.startswith(b"postgres: startup"):
+                os.kill(int(pid), signal.SIGSTOP)
+                return int(pid)
+        time.sleep(0.002)
+    raise AssertionError("the crash recovery ended before the test could pause it")
+
+
+def index_monitor_waited_past_its_budget(log_path: Path) -> bool:
+    log = log_path.read_text(errors="replace")
+    return any(
+        int(failing_for) >= INDEX_MONITOR_RETRY_BUDGET_SECONDS
+        for failing_for in MONITOR_WAITS_FOR_RECOVERY.findall(log)
+    )
+
+
+def test_live_sync_index_monitor_survives_postgres_crash_recovery(
+    private_postgres: PrivatePostgres,
+) -> None:
+    """
+    In live sync, with an application's index being built by hived's index monitor, the application's backend,
+    whose open snapshot the build waits for, is killed with SIGKILL. PostgreSQL ends every session, the build among
+    them, and its crash recovery is held for longer than psql-index-monitor-retry-budget. The index monitor keeps
+    reconnecting while PostgreSQL refuses connections as recovering, as psql-recovery-wait allows, instead of
+    shutting hived down; once the recovery ends it drops the interrupted build's invalid index and builds it again,
+    and hived keeps syncing blocks.
+    """
+    if not index_monitor_waits_out_recovery():
+        pytest.skip(
+            "the index monitor of the hived under test predates waiting out crash recovery (psql-recovery-wait)"
+        )
+    init_node = create_and_run_init_node_with_retry()
+
+    # the cluster is thrown away with the test
+    haf_node = HafNode(
+        database_url=private_postgres.url + "/haf_block_log", keep_database=True
+    )
+    connect_nodes(init_node, haf_node)
+    haf_node.run(
+        wait_for_live=True,
+        arguments=_NodeArgumentsWithIndexMonitorRetryBudget(
+            psql_index_monitor_retry_budget=str(INDEX_MONITOR_RETRY_BUDGET_SECONDS)
+        ),
+    )
+    haf_node.session.close()
+    hived_log = haf_node.directory / "stderr.log"
+
+    admin_url = haf_node.database_url.replace("postgres@", "haf_admin@")
+    admin_engine = sqlalchemy.create_engine(
+        admin_url, poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    with admin_engine.connect() as admin:
+        admin.execute(text("CREATE TABLE public.filler( n INTEGER )"))
+        admin.execute(
+            text(
+                f"INSERT INTO public.filler SELECT generate_series( 1, {FILLER_ROWS} )"
+            )
+        )
+        admin.execute(text(f"CREATE SCHEMA {APP_CONTEXT}"))
+        admin.execute(
+            text(
+                f"SELECT hive.app_create_context( '{APP_CONTEXT}', '{APP_CONTEXT}', _is_forking => FALSE )"
+            )
+        )
+
+    app_engine = sqlalchemy.create_engine(
+        admin_url, poolclass=NullPool, isolation_level="REPEATABLE READ"
+    )
+    app = app_engine.connect()
+    app_pid = app.execute(text("SELECT pg_backend_pid()")).scalar_one()
+
+    def index_build_waits_for_app() -> bool:
+        with admin_engine.connect() as admin:
+            return bool(
+                admin.execute(text(INDEX_BUILD_WAITS_FOR_SNAPSHOT)).scalar_one()
+            )
+
+    def index_status() -> tuple[str | None, bool | None]:
+        try:
+            with admin_engine.connect() as admin:
+                row = admin.execute(
+                    text(
+                        "SELECT ic.status, i.indisvalid FROM hafd.indexes_constraints ic "
+                        "LEFT JOIN pg_index i ON i.indexrelid = to_regclass( 'hafd.' || ic.index_constraint_name ) "
+                        "WHERE ic.index_constraint_name = :index"
+                    ),
+                    {"index": APP_INDEX},
+                ).one()
+                return row.status, row.indisvalid
+        except sqlalchemy.exc.OperationalError:
+            return None, None
+
+    try:
+        with admin_engine.connect() as admin:
+            admin.execute(
+                text("SELECT hive.register_index_dependency( :ctx, :cmd )"),
+                {
+                    "ctx": APP_CONTEXT,
+                    "cmd": f"CREATE INDEX {APP_INDEX} ON hafd.blocks ( signing_key )",
+                },
+            )
+        wait_until(
+            index_build_waits_for_app,
+            "the index monitor's build never waited for the application's snapshot",
+        )
+
+        os.kill(app_pid, signal.SIGKILL)
+        startup_pid = pause_crash_recovery(private_postgres.data_dir)
+        try:
+            wait_until(
+                lambda: index_monitor_waited_past_its_budget(hived_log),
+                "the index monitor never waited for the recovery past psql-index-monitor-retry-budget",
+            )
+        finally:
+            os.kill(startup_pid, signal.SIGCONT)
+    finally:
+        app.invalidate()
+        app_engine.dispose()
+
+    wait_until(
+        lambda: (
+            "Index monitor reconnected to the database"
+            in hived_log.read_text(errors="replace")
+        ),
+        "the index monitor never reconnected after the recovery",
+    )
+    wait_until(
+        lambda: index_status() == ("created", True),
+        f"{APP_INDEX} was not built again after its build was interrupted",
+    )
+
+    def synced_head() -> int:
+        with admin_engine.connect() as admin:
+            return int(
+                admin.execute(
+                    text("SELECT max( num ) FROM hive.blocks_view")
+                ).scalar_one()
+            )
+
+    head_after_recovery = synced_head()
+    wait_until(
+        lambda: synced_head() > head_after_recovery + 2,
+        "hived synced no blocks after the recovery",
+    )
+    admin_engine.dispose()
+    assert haf_node.is_running()
+
+    log = hived_log.read_text(errors="replace")
+    assert "Dropping invalid index after failed creation" in log
+    assert "Fatal error in poll_and_create_indexes thread" not in log
     assert "HAF is stopping synchronization" not in log
     haf_node.close()
 

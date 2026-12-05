@@ -1,5 +1,7 @@
 #include <hive/plugins/sql_serializer/contexts_compactor.hpp>
 
+#include <transactions_controller/transaction_controllers.hpp>
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -129,7 +131,12 @@ void contexts_compactor::run()
       // Dropping the connection also releases the gate, a session-level advisory lock.
       drop_connection();
       if ( !is_stopping() )
-        elog( "Compaction of hafd.contexts failed: ${e}; it will be retried at a later block", ( "e", error ) );
+      {
+        if ( transaction_controllers::is_database_recovering( error ) )
+          wlog( "Compaction of hafd.contexts is waiting for PostgreSQL to finish starting up or recovering: ${e}; it will be retried at a later block", ( "e", error ) );
+        else
+          elog( "Compaction of hafd.contexts failed: ${e}; it will be retried at a later block", ( "e", error ) );
+      }
     }
 
     {
