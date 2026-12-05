@@ -22,6 +22,24 @@
 SELECT pg_catalog.pg_extension_config_dump('hafd.operation_stage_chunks', '');
 SELECT pg_catalog.pg_extension_config_dump('hafd.operation_stage_attaches', '');
 
+-- The registry does not record what a chunk holds, so a chunk loaded by another version of HAF, which may have staged
+-- other operation types, cannot be vouched for: the extension's update drops every chunk (hived stages them again).
+DO
+$BODY$
+DECLARE
+    __chunk_table TEXT;
+BEGIN
+    FOR __chunk_table IN
+        SELECT format( 'hafd.%I', c.relname )
+        FROM pg_class c
+        WHERE c.relnamespace = 'hafd'::REGNAMESPACE AND c.relkind = 'r' AND c.relname LIKE 'operation\_stage\_chunk\_%'
+    LOOP
+        EXECUTE format( 'DROP TABLE %s CASCADE', __chunk_table );
+    END LOOP;
+    DELETE FROM hafd.operation_stage_chunks;
+END
+$BODY$;
+
 -- The first block of the chunk that holds _block_num.
 CREATE OR REPLACE FUNCTION hive.operation_stage_chunk_of( _block_num INTEGER )
     RETURNS INTEGER
@@ -32,9 +50,8 @@ $BODY$
     SELECT ( GREATEST( _block_num - 1, 0 ) / 10000 ) * 10000 + 1
 $BODY$;
 
--- The operation types a chunk holds: what the applications that stage operations read, all non-virtual types, the
--- frequent virtual ones and those hive.get_balance_impacting_operations() reads, which leaves out only rare virtual
--- types (shutdown_witness, hardfork, dhf_funding, expired_account_notification, ...).
+-- The operation types a chunk holds: every type, so a consumer that reads all of them (a count of the operations of
+-- each type) can read the stage instead of hafd.operations.
 CREATE OR REPLACE FUNCTION hive.operation_stage_op_types()
     RETURNS SMALLINT[]
     LANGUAGE sql
@@ -43,9 +60,6 @@ AS
 $BODY$
     SELECT COALESCE( array_agg( ot.id ORDER BY ot.id ), '{}' )
     FROM hafd.operation_types ot
-    WHERE NOT ot.is_virtual
-       OR ot.id IN ( 50, 51, 52, 53, 54, 55, 56, 57, 59, 61, 62, 63, 64, 65, 66, 68, 71, 72, 73, 80, 81, 83, 84, 85, 86, 88, 89, 90 )
-       OR ot.name IN ( SELECT b.get_balance_impacting_operations FROM hive.get_balance_impacting_operations() b )
 $BODY$;
 
 -- The contexts the stage is kept for: those that called hive.app_attach_staged_operations and are not in their
@@ -272,9 +286,8 @@ BEGIN
         JOIN hafd.operations o ON hafd.operation_id_to_block_num( o.id ) = b.num
         WHERE b.num BETWEEN %1$s AND %2$s
           AND o.id >= hafd.operation_id( %1$s, 0 ) AND o.id < hafd.operation_id( %3$s, 0 )
-          AND o.op_type_id = ANY( %4$L::SMALLINT[] )
         ORDER BY o.id$SQL$
-        , _first_block, __last_block, __last_block + 1, hive.operation_stage_op_types()
+        , _first_block, __last_block, __last_block + 1
     );
     RETURN NEXT;
 END;
@@ -356,7 +369,7 @@ $BODY$;
 -- _first_block.._last_block, or NULL when a chunk covering them is missing or cannot be vouched for: the caller then
 -- stages the range itself, as without the stage. It never waits for the stager.
 -- The view has the columns id, block_num, trx_in_block, op_pos, op_type_id, custom_json_type_id, body_value and
--- created_at (the block's), and the operations of the types hive.operation_stage_op_types() lists. Use it in the
+-- created_at (the block's), and the operations of every type (hive.operation_stage_op_types()). Use it in the
 -- calling transaction only: the chunks are locked against their drop until it ends, and a chunk dropped after that
 -- drops the view. The call makes _context a consumer of the stage until it is live; only a role that may act as the
 -- context's owner can make it. Until the context is live, each call also records whether the stage covered the range
