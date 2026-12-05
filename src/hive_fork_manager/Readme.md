@@ -998,6 +998,8 @@ Each also has its current `stage` (NULL before its first iteration) and `process
 (`hive.app_set_finalizing`) or in a massive stage other than the one of its stages furthest from the head. Such a stage starts near
 the head, where an application restores its indexes or finalizes before it processes blocks again (e.g. hivemind's
 `MASSIVE_WITH_INDEXES`), so `hived` does not pace the context meanwhile, whether or not it cleared its registration.
+Each also has its `last_active_at` (`hafd.contexts.last_active_at`): `hived` does not pace a context for which neither it nor
+`current_block_num` changed for `psql-massive-sync-pacing-stall-time` seconds, as one whose application is not running.
 
 #### hive.massive_sync_pacing_contexts()
 The contexts `hived` paces a massive sync for (`hive.app_set_massive_sync_pacing`): those of `hive.massive_sync_contexts()` that registered a maximum lead
@@ -1151,7 +1153,8 @@ While the context is attached, not in its `live` stage, and trails the head comm
 75% of `_max_lead_blocks`. The lead is density-aware: `_max_lead_blocks` also allows `_max_lead_blocks` times hived's
 `psql-massive-sync-pacing-dense-ops-per-block` (default 20) operations, and the context holds the pause only while it trails by more than
 both, so in the sparse early chain it may trail by more blocks (see src/sql_serializer/README.md). A context that holds the pause for `psql-massive-sync-pacing-max-pause` seconds (default 1800) is ignored
-until it is back within 75%, so a stopped application cannot stall `hived`. A context finalizing or in a massive stage after its first
+until it is back within 75%, and one whose application does not move it for `psql-massive-sync-pacing-stall-time` seconds (default 600) is
+not paced until it moves, so a stopped application cannot stall `hived`. A context finalizing or in a massive stage after its first
 (`processing_blocks` of `hive.massive_sync_contexts()`) is not paced, and pacing ends `psql-massive-sync-pacing-release-distance`
 blocks (default 2,000,000) before the end of the massive sync. Live sync is never paced, and `psql-massive-sync-pacing=false`
 ignores every registration (see src/sql_serializer/README.md). `NULL` or `0` clears the registration; a negative value raises.

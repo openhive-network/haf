@@ -28,8 +28,7 @@ namespace hive::plugins::sql_serializer {
       , uint32_t pruning_tail_size
       , std::shared_ptr< insert_autovacuum_restorer > insert_autovacuum
       , massive_sync_vacuum::settings vacuum_settings
-      , massive_sync_pacing::settings pacing_settings
-      , massive_sync_release::target_reader sync_target
+      , std::shared_ptr< massive_sync_pacing > pacing
       , bool synchronous_mode = false
     );
 
@@ -86,8 +85,9 @@ namespace hive::plugins::sql_serializer {
 
     /// null when psql-massive-sync-vacuum is off (insert_autovacuum null); declared before the writers, whose rendezvous calls it, so it outlives them
     std::unique_ptr< massive_sync_vacuum > _vacuum;
-    /// null when psql-massive-sync-pacing is off; declared before the writers, whose rendezvous calls it, so it outlives them
-    std::unique_ptr< massive_sync_pacing > _pacing;
+    /// null when psql-massive-sync-pacing is off; shared with the dumper of the rest of the massive sync, and declared
+    /// before the writers, whose rendezvous calls it, so it outlives them
+    const std::shared_ptr< massive_sync_pacing > _pacing;
 
     std::unique_ptr< block_data_container_t_writer > _block_writer;
     std::unique_ptr< transaction_data_container_t_writer > _transaction_writer;

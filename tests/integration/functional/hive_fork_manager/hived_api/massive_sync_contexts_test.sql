@@ -93,6 +93,10 @@ BEGIN
     ASSERT ( SELECT processing_blocks FROM hive.massive_sync_contexts() WHERE name = 'finalizing_ctx' )
         , 'A context that stopped finalizing is not processing blocks';
 
+    UPDATE hafd.contexts SET last_active_at = '2026-01-02 03:04:05' WHERE name = 'bulk_stage_ctx';
+    ASSERT ( SELECT last_active_at = '2026-01-02 03:04:05'::TIMESTAMP FROM hive.massive_sync_contexts() WHERE name = 'bulk_stage_ctx' )
+        , 'The context is not listed with when its application last moved it';
+
     UPDATE hafd.hive_state SET consistent_block = 12000;
     ASSERT ( SELECT bool_and( head_block = 12000 ) FROM hive.massive_sync_contexts() )
         , 'The head is not the block committed by hive.end_massive_sync';
