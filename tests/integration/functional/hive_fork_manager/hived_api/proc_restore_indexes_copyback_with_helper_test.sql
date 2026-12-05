@@ -2,6 +2,7 @@
 -- = 'copy'), as hived runs it, with a helper (hive.proc_help_restore_indexes) in another session: while the
 -- restore builds hive_account_operations_uq1, held up by this session's lock on its hafd.indexes_constraints
 -- row, the helper is not blocked on the reorder's steps and builds the table's plain index alongside it.
+-- On the plain hafd.account_operations of a database created before the table was partitioned (test.make_account_operations_plain).
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -11,6 +12,7 @@ BEGIN
     CREATE EXTENSION IF NOT EXISTS dblink;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    PERFORM test.make_account_operations_plain();
 
     INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
     SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 30000 ) i;
@@ -124,7 +126,7 @@ BEGIN
 
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints WHERE table_name = 'hafd.account_operations' AND is_foreign_key = FALSE AND status != 'created' ),
         'Not every index of hafd.account_operations was restored';
-    ASSERT ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass ),
+    ASSERT test.is_account_operations_clustered(),
         'hafd.account_operations is not marked clustered on hive_account_operations_uq1';
     ASSERT ( SELECT count(*) FROM hafd.account_operations ) = 30000, 'Rows were lost or duplicated';
     ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ),

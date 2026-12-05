@@ -51,6 +51,26 @@ prepare_pre_keyauth_removal_sql_script() {
     fi
 }
 
+# A version that created hafd.account_operations before it was partitioned: the current install script with the
+# table plain, without its default partition, and with the partition's storage option on the table.
+prepare_pre_partitioning_sql_script() {
+    version="$1"
+    script="$EXTENSION_DIR/hive_fork_manager--$version.sql"
+    sudo rm -f "$script"
+    sed -e '/^) PARTITION BY RANGE ( account_id );$/s/ PARTITION BY RANGE ( account_id )//' \
+        -e '/^CREATE TABLE IF NOT EXISTS hafd.account_operations_default PARTITION OF /d' \
+        -e '/^CREATE UNIQUE INDEX hive_account_operations_uq1_default /d' \
+        -e '/^ALTER TABLE hafd.account_operations_default ADD CONSTRAINT /d' \
+        -e "/^SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations_default', '');$/d" \
+        -e 's/^ALTER TABLE hafd.account_operations_default SET /ALTER TABLE hafd.account_operations SET /' \
+        -e '/^CREATE INDEX IF NOT EXISTS hive_account_operations_account_id_op_type_id_idx_default /d' \
+        "$(default_sql_script)" | sudo tee "$script" > /dev/null
+    if grep -q "account_operations_default PARTITION OF" "$script"; then
+        echo "TEST FAILED: could not make hafd.account_operations plain in the install script"
+        exit 45
+    fi
+}
+
 prepare_database() {
     "$SCRIPTS_DIR/setup_db.sh" --haf-db-name="$UPDATE_DB_NAME" "$@"
     exec_sql "SELECT hive.initialize_extension_data();"
@@ -113,10 +133,13 @@ check_table_is_empty() {
     fi
 }
 
+# A partitioned table has no clustering index, its partitions have them.
 make_account_operations_uq1_outdated() {
     exec_sql "ALTER TABLE hafd.account_operations DROP CONSTRAINT hive_account_operations_uq1;
-              ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_uq1 UNIQUE (account_id, account_op_seq_no);
-              ALTER TABLE hafd.account_operations CLUSTER ON hive_account_operations_uq1;"
+              ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_uq1 UNIQUE (account_id, account_op_seq_no);"
+    if [ "$(exec_sql "SELECT relkind FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")" = "r" ]; then
+        exec_sql "ALTER TABLE hafd.account_operations CLUSTER ON hive_account_operations_uq1;"
+    fi
 }
 
 # A HAF image ships only its own libhfm, so on a real upgrade the C functions of the deployed
@@ -336,7 +359,7 @@ count_account_operations_reorder_tables() {
 
 # Leaves the post-replay restore of hafd.account_operations stopped in its reorder, as hived does when it
 # stops there: in $1 'staging', with heap pages left to stage; 'sorting', with ranges left to sort; or
-# 'pending', sorted and awaiting its copy-back.
+# 'pending', sorted and awaiting their attach as the table's partitions.
 interrupt_account_operations_reorder() {
     exec_sql "SELECT hive.disable_fk_of_irreversible();
               SELECT hive.disable_indexes_of_irreversible();
@@ -597,19 +620,23 @@ update_database
     || { echo "TEST FAILED: the updated database still has KEYAUTH objects"; exit 44; }
 exec_sql "SELECT hive.app_state_providers_update( 1, 1, 'workaround' );" > /dev/null
 
-printf "\nTEST: Upgrade a database whose hive_account_operations_uq1 lacks INCLUDE (op_type_id) and whose deployed libhfm is not shipped. The index should be rebuilt in place.\n"
-prepare_database
+printf "\nTEST: Upgrade a database created before hafd.account_operations was partitioned, whose hive_account_operations_uq1 lacks INCLUDE (op_type_id) and whose deployed libhfm is not shipped. The schema should verify, the table stay plain, and the index be rebuilt in place.\n"
+prepare_pre_partitioning_sql_script 2222222222222222222222222222222222222222
+prepare_database --version="2222222222222222222222222222222222222222"
 make_account_operations_uq1_outdated
 unship_deployed_libhfm
 update_database
 check_account_operations_uq1
+[ "$(exec_sql "SELECT relkind FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")" = "r" ] \
+    || { echo "TEST FAILED: the update changed the plain hafd.account_operations"; exit 46; }
 [ "$(exec_sql "SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass")" = "t" ] \
     || { echo "TEST FAILED: hafd.account_operations is no longer clustered on hive_account_operations_uq1"; exit 7; }
 [ "$(exec_sql "SELECT count(*) FROM pg_indexes WHERE schemaname = 'hafd' AND indexname LIKE 'hive_account_operations_uq1%'")" = "1" ] \
     || { echo "TEST FAILED: a leftover hive_account_operations_uq1 index remains"; exit 8; }
 
 printf "\nTEST: Upgrade a database where an earlier update built hive_account_operations_uq1_new but failed in the swap. The index should be reused.\n"
-prepare_database
+prepare_pre_partitioning_sql_script 2222222222222222222222222222222222222222
+prepare_database --version="2222222222222222222222222222222222222222"
 make_account_operations_uq1_outdated
 exec_sql "CREATE UNIQUE INDEX hive_account_operations_uq1_new ON hafd.account_operations (account_id, account_op_seq_no) INCLUDE (op_type_id)"
 uq1_new_oid=$(index_oid hive_account_operations_uq1_new)
@@ -620,7 +647,8 @@ check_account_operations_uq1
     || { echo "TEST FAILED: the valid hive_account_operations_uq1_new was not reused"; exit 9; }
 
 printf "\nTEST: Upgrade a database where an earlier update was interrupted while building hive_account_operations_uq1_new. The index should be rebuilt.\n"
-prepare_database
+prepare_pre_partitioning_sql_script 2222222222222222222222222222222222222222
+prepare_database --version="2222222222222222222222222222222222222222"
 make_account_operations_uq1_outdated
 exec_sql "CREATE UNIQUE INDEX hive_account_operations_uq1_new ON hafd.account_operations (account_id, account_op_seq_no) INCLUDE (op_type_id)"
 uq1_new_oid=$(index_oid hive_account_operations_uq1_new)
@@ -632,6 +660,18 @@ check_account_operations_uq1
     || { echo "TEST FAILED: the invalid hive_account_operations_uq1_new was swapped in instead of rebuilt"; exit 10; }
 [ "$(exec_sql "SELECT indisvalid FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass")" = "t" ] \
     || { echo "TEST FAILED: hive_account_operations_uq1 is not valid"; exit 11; }
+
+printf "\nTEST: Upgrade a database whose partitioned hafd.account_operations has a hive_account_operations_uq1 lacking INCLUDE (op_type_id) and a leftover hive_account_operations_uq1_new. The constraint should be rebuilt in place, with an index on each partition.\n"
+prepare_database
+make_account_operations_uq1_outdated
+exec_sql "CREATE UNIQUE INDEX hive_account_operations_uq1_new ON hafd.account_operations (account_id, account_op_seq_no) INCLUDE (op_type_id)"
+unship_deployed_libhfm
+update_database
+check_account_operations_uq1
+[ "$(exec_sql "SELECT count(*) FROM pg_indexes WHERE schemaname = 'hafd' AND indexname LIKE 'hive_account_operations_uq1_new%'")" = "0" ] \
+    || { echo "TEST FAILED: the leftover hive_account_operations_uq1_new remains"; exit 47; }
+[ "$(exec_sql "SELECT count(*) FROM pg_inherits WHERE inhparent = 'hafd.hive_account_operations_uq1'::regclass")" = "1" ] \
+    || { echo "TEST FAILED: the default partition has no index of hive_account_operations_uq1"; exit 48; }
 
 printf "\nTEST: Upgrade a database that lacks columns the update adds to hafd tables and whose event-trigger functions are bound to a libhfm that is not shipped. The columns should be added and the triggers bound to the new libhfm.\n"
 prepare_database
@@ -955,7 +995,9 @@ for reorder_step in staging sorting pending; do
     printf "\nTEST: Start HAF on a database whose restore of hafd.account_operations stopped its reorder at %s. The update should drop the reorder's tables, and the restore then reorder the table again and build its indexes.\n" "$reorder_step"
     prepare_database
     interrupt_account_operations_reorder "$reorder_step"
-    [ "$(exec_sql "SELECT hive.account_operations_copyback_state() IS NOT DISTINCT FROM NULLIF('$reorder_step', 'staging')")" = "t" ] \
+    # the states of the partitioned table's reorder, whose sorted ranges become its partitions
+    expected_state=$(case "$reorder_step" in sorting) echo staged ;; pending) echo sorted ;; esac)
+    [ "$(exec_sql "SELECT hive.account_operations_copyback_state() IS NOT DISTINCT FROM NULLIF('$expected_state', '')")" = "t" ] \
         || { echo "TEST FAILED: could not stop the reorder of hafd.account_operations at $reorder_step"; exit 83; }
     update_database
     [ "$(count_account_operations_reorder_tables)" = "0" ] \

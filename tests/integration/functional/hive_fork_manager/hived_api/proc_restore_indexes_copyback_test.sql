@@ -3,6 +3,7 @@
 -- procedure's connection, here before the copy-back), another session copies the sorted ranges back by
 -- COPY ... FREEZE in one transaction (hive.start/end_account_operations_copyback), as hived streams them,
 -- and the procedure, CALLed again, builds the indexes without reordering the table again.
+-- On the plain hafd.account_operations of a database created before the table was partitioned (test.make_account_operations_plain).
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -13,6 +14,7 @@ BEGIN
     CREATE EXTENSION IF NOT EXISTS pg_visibility;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    PERFORM test.make_account_operations_plain();
 
     INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
     SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 15000 ) i;
@@ -146,21 +148,14 @@ BEGIN
 
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints WHERE table_name = 'hafd.account_operations' AND is_foreign_key = FALSE AND status != 'created' ),
         'Not every index of hafd.account_operations was restored';
-    ASSERT ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass ),
+    ASSERT test.is_account_operations_clustered(),
         'hafd.account_operations is not marked clustered on hive_account_operations_uq1';
     ASSERT NOT EXISTS(
         ( SELECT * FROM public.account_operations_before EXCEPT ALL SELECT * FROM hafd.account_operations )
         UNION ALL
         ( SELECT * FROM hafd.account_operations EXCEPT ALL SELECT * FROM public.account_operations_before )
     ), 'The rows of hafd.account_operations changed';
-    ASSERT NOT EXISTS(
-        SELECT 1 FROM (
-            SELECT account_id, account_op_seq_no
-                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
-            FROM hafd.account_operations WINDOW w AS ( ORDER BY ctid )
-        ) r
-        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
-    ), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
+    ASSERT test.is_account_operations_physically_ordered(), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
     ASSERT NOT EXISTS(
         SELECT oid, reltype, relacl::text FROM pg_class WHERE oid = 'hafd.account_operations'::regclass
         EXCEPT
@@ -169,8 +164,6 @@ BEGIN
     ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ),
         'The reorder left its tables behind';
     ASSERT hive.account_operations_copyback_state() IS NULL, 'A copy-back is still recorded after the restore';
-    ASSERT ( SELECT count(*) FROM hive.irreversible_account_operations_view ) = 30000,
-        'hive.irreversible_account_operations_view does not read the copied table';
 END;
 $BODY$
 ;

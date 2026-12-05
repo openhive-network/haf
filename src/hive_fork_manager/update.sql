@@ -527,7 +527,7 @@ BEGIN
            and i.oid = ix.indexrelid
            and a.attrelid = t.oid
            and a.attnum = ANY(ix.indkey)
-           and t.relkind = 'r'
+           and t.relkind IN ( 'r', 'p' ) -- a partitioned table's own indexes, as a plain one's
            and t.relname like _table_name
            and t.relnamespace = (SELECT oid from pg_catalog.pg_namespace where nspname=schema_name)
          order by
@@ -610,6 +610,9 @@ BEGIN
     AND hrt.shadow_table_name IS NULL -- is not a shadow table
     AND spr.tables IS NULL -- is not a state provider table
     AND ist.table_name NOT LIKE 'operation\_stage\_chunk\_%' -- is not a chunk of the operation stage, which hived drops
+    -- is not a partition, e.g. of hafd.account_operations, whose partitions its reorder replaces and a database
+    -- created before it was partitioned lacks; the partitioned table itself is compared
+    AND NOT EXISTS( SELECT 1 FROM pg_class c WHERE c.relnamespace = 'hafd'::regnamespace AND c.relname = ist.table_name AND c.relispartition )
     ORDER BY ist.table_name;
 END;
 $BODY$

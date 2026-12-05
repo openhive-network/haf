@@ -58,17 +58,10 @@ $BODY$
 BEGIN
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints WHERE table_name = 'hafd.account_operations' AND is_foreign_key = FALSE AND status != 'created' ),
         'Not every index of hafd.account_operations was restored';
-    ASSERT ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass ),
+    ASSERT test.is_account_operations_clustered(),
         'hafd.account_operations is not marked clustered on hive_account_operations_uq1';
     ASSERT ( SELECT count(*) FROM hafd.account_operations ) = 30000, 'Rows were lost or duplicated';
-    ASSERT NOT EXISTS(
-        SELECT 1 FROM (
-            SELECT account_id, account_op_seq_no
-                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
-            FROM hafd.account_operations WINDOW w AS ( ORDER BY ctid )
-        ) r
-        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
-    ), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
+    ASSERT test.is_account_operations_physically_ordered(), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
     ASSERT ( SELECT count( DISTINCT xmin::text ) FROM hafd.account_operations ) = 1,
         'hafd.account_operations was not reordered by the rewrite';
     ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ),

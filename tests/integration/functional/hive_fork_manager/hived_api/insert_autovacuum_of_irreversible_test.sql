@@ -20,7 +20,7 @@ BEGIN
         FROM pg_class
         WHERE relnamespace = 'hafd'::REGNAMESPACE
           AND reloptions @> ARRAY['autovacuum_vacuum_insert_threshold=-1']
-    ) = ARRAY[ 'account_operations', 'blocks', 'operations', 'transactions' ]
+    ) = ARRAY[ 'account_operations_default', 'blocks', 'operations', 'transactions' ]
     , 'hive.disable_insert_autovacuum_of_irreversible should turn insert autovacuum off for the tables hived vacuums during a massive sync';
 END;
 $BODY$
@@ -54,7 +54,7 @@ BEGIN
         FROM pg_class
         WHERE relnamespace = 'hafd'::REGNAMESPACE
           AND reloptions @> ARRAY['autovacuum_vacuum_insert_scale_factor=0.005']
-    ) = ARRAY[ 'account_operations', 'blocks', 'operations', 'transactions' ]
+    ) = ARRAY[ 'account_operations_default', 'blocks', 'operations', 'transactions' ]
     , 'toggling insert autovacuum should keep the tables'' insert scale factor';
 
     ASSERT (
@@ -62,11 +62,11 @@ BEGIN
         FROM hive.massive_sync_vacuums()
         WHERE heap_pages >= 0
     ) = ARRAY[
-          'account_operations:VACUUM (TRUNCATE false) hafd.account_operations'
+          'account_operations_default:VACUUM (TRUNCATE false) hafd.account_operations_default'
         , 'blocks:VACUUM (FREEZE, TRUNCATE false) hafd.blocks'
         , 'operations:VACUUM (FREEZE, TRUNCATE false) hafd.operations'
         , 'transactions:VACUUM (FREEZE, TRUNCATE false) hafd.transactions'
-    ], 'hive.massive_sync_vacuums should freeze operations, transactions and blocks and vacuum account_operations';
+    ], 'hive.massive_sync_vacuums should freeze operations, transactions and blocks and vacuum the partitions of account_operations';
 END;
 $BODY$
 ;

@@ -461,7 +461,8 @@ BEGIN
       , hive.default_massive_sync_index_class( _schema || '.' || _table, T.indexname )
     FROM
     (
-      SELECT indexname, indexdef
+      -- an index of a partitioned table is defined ON ONLY it, which would not build its partitions' indexes
+      SELECT indexname, regexp_replace( indexdef, ' ON ONLY ', ' ON ' ) AS indexdef
       FROM pg_indexes
       WHERE schemaname = _schema AND tablename = _table
     ) T LEFT JOIN hafd.indexes_constraints ic ON( T.indexname = ic.index_constraint_name )
@@ -619,6 +620,9 @@ BEGIN
 
   RAISE NOTICE 'Cluster index dropped, restoring it before other indexes for faster clustering';
   UPDATE hafd.indexes_constraints SET status = 'creating' WHERE command = __command;
+  IF hive.is_account_operations_partitioned() THEN
+    PERFORM hive.restore_account_operations_partition_indexes( 'hive_account_operations_uq1', __command );
+  END IF;
   EXECUTE __command;
   RETURN TRUE;
 END;
@@ -626,13 +630,29 @@ $function$
 LANGUAGE plpgsql VOLATILE
 ;
 
+-- A partitioned table is clustered partition by partition, each on its own index of hive_account_operations_uq1,
+-- which becomes its clustering index: the table has none, and its CLUSTER cannot run in a transaction block.
 CREATE OR REPLACE FUNCTION hive.cluster_account_operations()
 RETURNS VOID
 AS
 $function$
+DECLARE
+  __partition REGCLASS;
+  __index TEXT;
 BEGIN
   RAISE NOTICE 'Clustering hafd.account_operations, this takes a while...';
-  CLUSTER hafd.account_operations using hive_account_operations_uq1;
+  IF hive.is_account_operations_partitioned() THEN
+    FOR __partition, __index IN
+      SELECT pi.indrelid::REGCLASS, c.relname
+      FROM pg_inherits i JOIN pg_index pi ON pi.indexrelid = i.inhrelid JOIN pg_class c ON c.oid = i.inhrelid
+      WHERE i.inhparent = 'hafd.hive_account_operations_uq1'::regclass
+      ORDER BY pi.indrelid::REGCLASS::TEXT
+    LOOP
+      EXECUTE format( 'CLUSTER %s USING %I', __partition, __index );
+    END LOOP;
+  ELSE
+    CLUSTER hafd.account_operations using hive_account_operations_uq1;
+  END IF;
   UPDATE hafd.indexes_constraints SET status = 'created'
   WHERE table_name = 'hafd.account_operations' AND index_constraint_name = 'hive_account_operations_uq1';
 END;
@@ -648,6 +668,210 @@ BEGIN
   IF hive.restore_account_operations_cluster_index() THEN
     PERFORM hive.cluster_account_operations();
   END IF;
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
+-- Whether hafd.account_operations is partitioned by account_id ranges, as a database created since it is has it.
+-- A database created before keeps its plain table, which the reorder copies its sorted ranges back into.
+CREATE OR REPLACE FUNCTION hive.is_account_operations_partitioned()
+RETURNS BOOLEAN
+AS
+$function$
+  SELECT relkind = 'p' FROM pg_class WHERE oid = 'hafd.account_operations'::regclass;
+$function$
+LANGUAGE sql STABLE
+;
+
+-- The tables that hold the rows of hafd.account_operations, by name: its partitions, or the table itself when it is
+-- not partitioned. Read from the catalog, without locking them: pg_partition_tree would lock each until the caller's
+-- transaction ends, so that sessions which each lock a partition of their own for an index build would deadlock.
+-- The partitions are not partitioned themselves.
+CREATE OR REPLACE FUNCTION hive.account_operations_leaves()
+RETURNS SETOF REGCLASS
+AS
+$function$
+  SELECT l.relid FROM (
+    SELECT inhrelid::REGCLASS AS relid FROM pg_inherits WHERE inhparent = 'hafd.account_operations'::regclass
+    UNION ALL
+    SELECT 'hafd.account_operations'::regclass WHERE NOT hive.is_account_operations_partitioned()
+  ) l
+  ORDER BY l.relid::TEXT;
+$function$
+LANGUAGE sql STABLE
+;
+
+-- The size of hafd.account_operations in pages, of its partitions together.
+CREATE OR REPLACE FUNCTION hive.account_operations_pages()
+RETURNS BIGINT
+AS
+$function$
+  SELECT COALESCE( sum( pg_relation_size( l ) ), 0 )::BIGINT / current_setting( 'block_size' )::BIGINT
+  FROM hive.account_operations_leaves() l;
+$function$
+LANGUAGE sql STABLE
+;
+
+-- The name of the index of partition _partition of hafd.account_operations that the index or PK/UNIQUE constraint
+-- _index_constraint_name of the table attaches: the index's name, cut to fit, and the partition's past 'account_operations_'.
+CREATE OR REPLACE FUNCTION hive.account_operations_partition_index_name( _partition REGCLASS, _index_constraint_name TEXT )
+RETURNS TEXT
+AS
+$function$
+  SELECT left( _index_constraint_name, 62 - length( p.suffix ) ) || '_' || p.suffix
+  FROM ( SELECT regexp_replace( relname, '^account_operations_', '' ) AS suffix FROM pg_class WHERE oid = _partition ) p;
+$function$
+LANGUAGE sql STABLE
+;
+
+-- The statements that build, on partition _partition of hafd.account_operations, the index named by
+-- hive.account_operations_partition_index_name that _command, the saved command of the table's index or PK/UNIQUE
+-- constraint _index_constraint_name, attaches instead of building it once each partition has one: a CREATE INDEX for
+-- an index; for a constraint, a CREATE UNIQUE INDEX and an ADD CONSTRAINT ... USING INDEX of the partition, since
+-- ADD CONSTRAINT on a partitioned table attaches its partitions' constraints but builds an index beside a bare one.
+-- _concurrently builds the index CONCURRENTLY. NULL when _command is neither, so that it is built on the table alone.
+CREATE OR REPLACE FUNCTION hive.account_operations_partition_index_commands( _partition REGCLASS, _index_constraint_name TEXT, _command TEXT, _concurrently BOOLEAN DEFAULT FALSE )
+RETURNS TEXT[]
+AS
+$function$
+DECLARE
+  __name TEXT := hive.account_operations_partition_index_name( _partition, _index_constraint_name );
+  __concurrently TEXT := CASE WHEN _concurrently THEN 'CONCURRENTLY ' ELSE '' END;
+  __parts TEXT[];
+BEGIN
+  __parts := regexp_match( _command, '^ALTER TABLE \S+ ADD CONSTRAINT \S+ (PRIMARY KEY|UNIQUE) (\([^()]*\)(?: INCLUDE \([^()]*\))?)$' );
+  IF __parts IS NOT NULL THEN
+    RETURN ARRAY[ format( 'CREATE UNIQUE INDEX %s%I ON %s %s', __concurrently, __name, _partition, __parts[2] )
+                , format( 'ALTER TABLE %s ADD CONSTRAINT %I %s USING INDEX %I', _partition, __name, __parts[1], __name ) ];
+  END IF;
+  __parts := regexp_match( _command, '^\s*(CREATE\s+(?:UNIQUE\s+)?INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?\S+\s+ON\s+(?:ONLY\s+)?[\w."]+\s*(.*)$', 'i' );
+  IF __parts IS NOT NULL THEN
+    RETURN ARRAY[ format( '%s %s%I ON %s %s', __parts[1], __concurrently, __name, _partition, __parts[2] ) ];
+  END IF;
+  RETURN NULL;
+END;
+$function$
+LANGUAGE plpgsql STABLE
+;
+
+-- Whether partition _partition of hafd.account_operations has a valid index named by hive.account_operations_partition_index_name.
+CREATE OR REPLACE FUNCTION hive.is_account_operations_partition_index_built( _partition REGCLASS, _index_constraint_name TEXT )
+RETURNS BOOLEAN
+AS
+$function$
+  SELECT EXISTS( SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                 WHERE i.indrelid = _partition AND i.indisvalid AND c.relnamespace = 'hafd'::regnamespace
+                   AND c.relname = hive.account_operations_partition_index_name( _partition, _index_constraint_name ) );
+$function$
+LANGUAGE sql STABLE
+;
+
+-- Whether running the saved command of the index or PK/UNIQUE constraint _index_constraint_name on the partitioned
+-- hafd.account_operations only attaches its partitions' indexes: each partition has one
+-- (hive.is_account_operations_partition_index_built), or the command is not built per partition at all.
+CREATE OR REPLACE FUNCTION hive.are_account_operations_partition_indexes_built( _index_constraint_name TEXT )
+RETURNS BOOLEAN
+AS
+$function$
+  SELECT NOT EXISTS(
+    SELECT 1 FROM hafd.indexes_constraints ic, hive.account_operations_leaves() l
+    WHERE ic.table_name = 'hafd.account_operations' AND ic.index_constraint_name = _index_constraint_name
+      AND hive.account_operations_partition_index_commands( l, ic.index_constraint_name, ic.command ) IS NOT NULL
+      AND NOT hive.is_account_operations_partition_index_built( l, ic.index_constraint_name ) );
+$function$
+LANGUAGE sql STABLE
+;
+
+-- Builds, one after another in the caller's transaction, the indexes of the partitions of the partitioned
+-- hafd.account_operations that the saved command _command of its index or PK/UNIQUE constraint _index_constraint_name
+-- attaches and that are not built yet (hive.account_operations_partition_index_commands), so that the command, run
+-- next, only attaches them, and they are named as those built in parallel are.
+CREATE OR REPLACE FUNCTION hive.restore_account_operations_partition_indexes( _index_constraint_name TEXT, _command TEXT )
+RETURNS VOID
+AS
+$function$
+DECLARE
+  __partition REGCLASS;
+  __statement TEXT;
+BEGIN
+  FOR __partition IN SELECT l FROM hive.account_operations_leaves() l LOOP
+    CONTINUE WHEN hive.is_account_operations_partition_index_built( __partition, _index_constraint_name );
+    FOR __statement IN SELECT unnest( hive.account_operations_partition_index_commands( __partition, _index_constraint_name, _command ) ) LOOP
+      EXECUTE __statement;
+    END LOOP;
+  END LOOP;
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
+-- Whether the partitions of the partitioned hafd.account_operations may get their indexes of the index or PK/UNIQUE
+-- constraint _index_constraint_name built (hive.restore_next_account_operations_partition_index): those of
+-- hive_account_operations_uq1 while hive.proc_restore_indexes builds it on the table it reordered
+-- (hive.is_account_operations_cluster_index_building), the others once hive_account_operations_uq1 is attached, since
+-- attaching it locks every partition, which their builds would hold back.
+CREATE OR REPLACE FUNCTION hive.is_account_operations_partition_index_ready( _index_constraint_name TEXT )
+RETURNS BOOLEAN
+AS
+$function$
+  SELECT CASE WHEN _index_constraint_name = 'hive_account_operations_uq1' THEN hive.is_account_operations_cluster_index_building()
+              ELSE NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints
+                               WHERE table_name = 'hafd.account_operations' AND index_constraint_name = 'hive_account_operations_uq1'
+                                 AND status IN ( 'missing', 'creating' ) )
+         END;
+$function$
+LANGUAGE sql STABLE
+;
+
+-- Claims the build of an index of a partition of the partitioned hafd.account_operations that no session is doing, of
+-- a 'missing' index or PK/UNIQUE constraint of the table that hive.is_account_operations_partition_index_ready, and does
+-- it in the caller's transaction, which commits next (hive.account_operations_partition_index_commands): those of the
+-- constraints first, then in hive.index_restore_order, the largest partitions first. A partition's
+-- hive_account_operations_uq1 index is marked its clustering index, for CLUSTER of the partition. Once each partition
+-- has its index, hive.restore_next_index runs the command on the table, which only attaches them. Returns FALSE when
+-- there is no build to claim.
+CREATE OR REPLACE FUNCTION hive.restore_next_account_operations_partition_index()
+RETURNS BOOLEAN
+AS
+$function$
+DECLARE
+  __name TEXT;
+  __command TEXT;
+  __partition REGCLASS;
+  __commands TEXT[];
+  __statement TEXT;
+  __start_time TIMESTAMP;
+BEGIN
+  FOR __name, __command IN
+    SELECT ic.index_constraint_name, ic.command FROM hafd.indexes_constraints ic
+    WHERE ic.table_name = 'hafd.account_operations' AND NOT ic.is_foreign_key AND ic.status = 'missing'
+      AND ( ic.is_constraint OR ic.is_index ) AND hive.is_account_operations_partition_index_ready( ic.index_constraint_name )
+    ORDER BY NOT ic.is_constraint, hive.index_restore_order( ic.table_name, ic.command ), ic.index_constraint_name
+  LOOP
+    FOR __partition IN SELECT l FROM hive.account_operations_leaves() l ORDER BY pg_relation_size( l ) DESC, l::TEXT LOOP
+      __commands := hive.account_operations_partition_index_commands( __partition, __name, __command );
+      EXIT WHEN __commands IS NULL;
+      CONTINUE WHEN hive.is_account_operations_partition_index_built( __partition, __name );
+      CONTINUE WHEN NOT pg_try_advisory_xact_lock( hashtextextended( 'hive.restore_next_account_operations_partition_index '
+                                                                     || hive.account_operations_partition_index_name( __partition, __name ), 0 ) );
+      -- built by a session that committed it between the check and the lock; a statement of its own, which
+      -- sees what committed since the check's
+      CONTINUE WHEN hive.is_account_operations_partition_index_built( __partition, __name );
+
+      RAISE NOTICE 'Restoring index % of partition %', __name, __partition;
+      __start_time := clock_timestamp();
+      FOREACH __statement IN ARRAY __commands LOOP
+        EXECUTE __statement;
+      END LOOP;
+      IF __name = 'hive_account_operations_uq1' THEN
+        EXECUTE format( 'ALTER TABLE %s CLUSTER ON %I', __partition, hive.account_operations_partition_index_name( __partition, __name ) );
+      END IF;
+      RAISE NOTICE 'Index % of partition % created in % seconds', __name, __partition, EXTRACT( EPOCH FROM clock_timestamp() - __start_time );
+      RETURN TRUE;
+    END LOOP;
+  END LOOP;
+  RETURN FALSE;
 END;
 $function$
 LANGUAGE plpgsql VOLATILE
@@ -678,7 +902,10 @@ LANGUAGE plpgsql STABLE
 -- FREEZE), which writes the rows frozen and sets the visibility map of the pages it fills. COPY FREEZE must
 -- be a top-level statement, so with 'copy' the procedure returns once the table is sorted and leaves the
 -- copy-back to its caller (hive.start_account_operations_copyback); hived does it, and sets 'copy' for its
--- session unless the setting is set for the database or role.
+-- session unless the setting is set for the database or role. The partitioned table has no copy-back, its sorted
+-- ranges become its partitions (hive.attach_account_operations_ranges): with 'insert' they are sorted by
+-- INSERT ... SELECT, with 'copy' the procedure returns once the table is staged and leaves their sort to its caller,
+-- by a COPY ... FREEZE into each range's table (hive.start_account_operations_range_copy), several at once.
 CREATE OR REPLACE FUNCTION hive.account_operations_copyback_method()
 RETURNS TEXT
 AS
@@ -708,7 +935,7 @@ $function$
 DECLARE
   __free_setting TEXT := NULLIF( current_setting( 'hive.account_operations_reorder_free_space', TRUE ), '' );
   __margin_setting TEXT := NULLIF( current_setting( 'hive.account_operations_reorder_space_margin', TRUE ), '' );
-  __heap BIGINT := pg_relation_size( 'hafd.account_operations' );
+  __heap BIGINT := hive.account_operations_pages() * current_setting( 'block_size' )::BIGINT;
   __needed BIGINT;
   __free BIGINT;
 BEGIN
@@ -753,12 +980,16 @@ $function$
 LANGUAGE plpgsql VOLATILE
 ;
 
+DROP FUNCTION IF EXISTS hive.prepare_account_operations_reorder( INTEGER );
+
 -- Prepares hive.proc_reorder_account_operations: unlogged staging partitions of hafd.account_operations,
 -- each a range of account_id holding about _pages_per_step pages of rows, the bounds taken from a sample
 -- of the table, and the steps of the reorder in hafd.account_operations_reorder_steps: a 'stage' step for
--- every _pages_per_step pages of the heap and a 'sort' step for every partition. Returns the size of the
--- heap in pages, for hive.finish_account_operations_reorder. The caller commits, so other sessions see the steps.
-CREATE OR REPLACE FUNCTION hive.prepare_account_operations_reorder( in _pages_per_step INTEGER DEFAULT 1048576 )
+-- every _pages_per_step pages of the heap, of each partition of a partitioned table, and a 'sort' step for every
+-- range, or with _copy a 'copy' step, which only hive.start_account_operations_range_copy claims and which needs a
+-- partitioned table. The bounds of each range are recorded with its step, for the partition it becomes. Returns the
+-- size of the heap in pages, for hive.finish_account_operations_reorder. The caller commits, so other sessions see the steps.
+CREATE OR REPLACE FUNCTION hive.prepare_account_operations_reorder( in _pages_per_step INTEGER DEFAULT 1048576, in _copy BOOLEAN DEFAULT FALSE )
 RETURNS BIGINT
 AS
 $function$
@@ -771,9 +1002,12 @@ BEGIN
   IF _pages_per_step < 1 THEN
     RAISE EXCEPTION '_pages_per_step must be positive, not %', _pages_per_step;
   END IF;
+  IF _copy AND NOT hive.is_account_operations_partitioned() THEN
+    RAISE EXCEPTION 'The ranges of a plain hafd.account_operations are copied back, not copied into partitions';
+  END IF;
 
   PERFORM hive.drop_account_operations_reorder_tables();
-  __pages := pg_relation_size( 'hafd.account_operations' ) / current_setting( 'block_size' )::BIGINT;
+  __pages := hive.account_operations_pages();
   __buckets := GREATEST( 1, ceil( __pages::NUMERIC / _pages_per_step ) );
 
   -- SYSTEM sampling reads whole pages: about 10000 of them, or all of a small table
@@ -794,20 +1028,34 @@ BEGIN
       , COALESCE( __bounds[ __bucket + 1 ]::TEXT, 'MAXVALUE' ) );
   END LOOP;
 
-  -- arg is the first page of a 'stage' step and the partition of a 'sort' step; the 'heap' row, done from
-  -- the start, holds the size of the heap in pages, and hive.end_account_operations_copyback adds a 'copied' row
+  -- arg is the first page of a 'stage' step, counted over the partitions one after another, and the range of a
+  -- 'sort' or 'copy' step; a 'stage' step copies the pages from first_page of relation, a range holds the account_ids
+  -- from lower_bound to below upper_bound, NULL for no bound. The 'heap' row, done from the start, holds the size of
+  -- the heap in pages; hive.end_account_operations_copyback adds a 'copied' row, hive.attach_account_operations_ranges an 'attached' one
   CREATE UNLOGGED TABLE hafd.account_operations_reorder_steps (
       kind TEXT NOT NULL
     , arg BIGINT NOT NULL
     , pages BIGINT
     , rows BIGINT
     , done BOOLEAN NOT NULL DEFAULT FALSE
+    , relation TEXT
+    , first_page BIGINT
+    , lower_bound INTEGER
+    , upper_bound INTEGER
     , PRIMARY KEY ( kind, arg )
   );
-  INSERT INTO hafd.account_operations_reorder_steps( kind, arg, pages )
-  SELECT 'stage', page, _pages_per_step FROM generate_series( 0, __pages - 1, _pages_per_step ) page
-  UNION ALL
-  SELECT 'sort', bucket, NULL FROM generate_series( 0, cardinality( __bounds ) ) bucket;
+  INSERT INTO hafd.account_operations_reorder_steps( kind, arg, pages, relation, first_page )
+  SELECT 'stage', l.offset_pages + page, _pages_per_step, l.relation, page
+  FROM (
+    SELECT leaf::TEXT AS relation, pg_relation_size( leaf ) / current_setting( 'block_size' )::BIGINT AS leaf_pages
+         , COALESCE( sum( pg_relation_size( leaf ) / current_setting( 'block_size' )::BIGINT )
+                       OVER ( ORDER BY leaf::TEXT ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING ), 0 ) AS offset_pages
+    FROM hive.account_operations_leaves() leaf
+  ) l
+  CROSS JOIN LATERAL generate_series( 0, l.leaf_pages - 1, _pages_per_step ) page;
+  INSERT INTO hafd.account_operations_reorder_steps( kind, arg, lower_bound, upper_bound )
+  SELECT CASE WHEN _copy THEN 'copy' ELSE 'sort' END, bucket, __bounds[ bucket ], __bounds[ bucket + 1 ]
+  FROM generate_series( 0, cardinality( __bounds ) ) bucket;
   INSERT INTO hafd.account_operations_reorder_steps( kind, arg, pages, done ) VALUES ( 'heap', 0, __pages, TRUE );
 
   RETURN __pages;
@@ -816,12 +1064,39 @@ $function$
 LANGUAGE plpgsql VOLATILE
 ;
 
+-- Creates the table that range _arg of the prepared reorder of the partitioned hafd.account_operations is sorted into,
+-- to be attached as a partition (hive.attach_account_operations_ranges), and returns its name: logged, with the
+-- table's columns and NOT NULL constraints and a CHECK constraint of the range's bounds, which is checked as rows are
+-- written, so that the attach finds the partition's bounds implied by it instead of scanning the table.
+CREATE OR REPLACE FUNCTION hive.create_account_operations_range_table( in _arg BIGINT )
+RETURNS TEXT
+AS
+$function$
+DECLARE
+  __name TEXT := 'account_operations_reorder_sorted_' || _arg;
+  __bounds TEXT;
+BEGIN
+  SELECT COALESCE( NULLIF( concat_ws( ' AND ', 'account_id >= ' || lower_bound, 'account_id < ' || upper_bound ), '' ), 'TRUE' )
+  INTO __bounds
+  FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) AND arg = _arg;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The reorder of hafd.account_operations has no range %', _arg;
+  END IF;
+  EXECUTE format( 'CREATE TABLE hafd.%I ( LIKE hafd.account_operations, CONSTRAINT %I CHECK ( %s ) )', __name, __name || '_bounds', __bounds );
+  RETURN format( 'hafd.%I', __name );
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
 -- Claims a step of the running hive.proc_reorder_account_operations that no session has done or is doing,
 -- does it and marks it done, in the caller's transaction, which commits next. A 'stage' step copies its
--- pages of the heap into the staging partitions, a 'sort' step sorts its partition into an unlogged table
--- of its own; 'sort' steps are claimed only once every 'stage' step is done, in account_id order, in which
--- the copy-back streams them. _kind, when given, limits the claim to steps of that kind. Returns FALSE when
--- there is no step to claim: no reorder runs, or each of its steps (of _kind) is done or being done.
+-- pages of the heap into the staging partitions, a 'sort' step sorts its partition into a table of its own,
+-- unlogged for a plain hafd.account_operations, which the copy-back reads, and the partition-to-be of a partitioned
+-- one (hive.create_account_operations_range_table); 'sort' steps are claimed only once every 'stage' step is done,
+-- in account_id order, in which the copy-back streams them. 'copy' steps are left to hive.start_account_operations_range_copy.
+-- _kind, when given, limits the claim to steps of that kind. Returns FALSE when there is no step to claim: no
+-- reorder runs, or each of its steps (of _kind) is done or being done.
 CREATE OR REPLACE FUNCTION hive.do_account_operations_reorder_step( in _kind TEXT DEFAULT NULL )
 RETURNS BOOLEAN
 AS
@@ -830,15 +1105,17 @@ DECLARE
   __kind TEXT;
   __arg BIGINT;
   __pages BIGINT;
+  __relation TEXT;
+  __first_page BIGINT;
   __rows BIGINT;
 BEGIN
   BEGIN
     EXECUTE
-      'SELECT kind, arg, pages FROM hafd.account_operations_reorder_steps s
-       WHERE NOT done AND kind = COALESCE( $1, kind ) AND ( kind = ''stage'' OR NOT EXISTS(
+      'SELECT kind, arg, pages, relation, first_page FROM hafd.account_operations_reorder_steps s
+       WHERE NOT done AND kind IN ( ''stage'', ''sort'' ) AND kind = COALESCE( $1, kind ) AND ( kind = ''stage'' OR NOT EXISTS(
          SELECT 1 FROM hafd.account_operations_reorder_steps WHERE kind = ''stage'' AND NOT done ) )
        ORDER BY kind = ''sort'', arg LIMIT 1 FOR UPDATE OF s SKIP LOCKED'
-    INTO __kind, __arg, __pages
+    INTO __kind, __arg, __pages, __relation, __first_page
     USING _kind;
   EXCEPTION WHEN undefined_table THEN
     -- no reorder runs, or the one that ran has just dropped its tables
@@ -849,9 +1126,14 @@ BEGIN
   END IF;
 
   IF __kind = 'stage' THEN
-    EXECUTE 'INSERT INTO hafd.account_operations_reorder_staging SELECT * FROM hafd.account_operations WHERE ctid >= $1 AND ctid < $2'
-      USING format( '(%s,0)', __arg )::TID, format( '(%s,0)', __arg + __pages )::TID;
+    EXECUTE format( 'INSERT INTO hafd.account_operations_reorder_staging SELECT * FROM %s WHERE ctid >= $1 AND ctid < $2', __relation )
+      USING format( '(%s,0)', __first_page )::TID, format( '(%s,0)', __first_page + __pages )::TID;
     GET DIAGNOSTICS __rows = ROW_COUNT;
+  ELSIF hive.is_account_operations_partitioned() THEN
+    EXECUTE format( 'INSERT INTO %s SELECT * FROM hafd.%I ORDER BY account_id, account_op_seq_no'
+      , hive.create_account_operations_range_table( __arg ), 'account_operations_reorder_part_' || __arg );
+    GET DIAGNOSTICS __rows = ROW_COUNT;
+    EXECUTE format( 'DROP TABLE hafd.%I', 'account_operations_reorder_part_' || __arg );
   ELSE
     EXECUTE format( 'CREATE UNLOGGED TABLE hafd.%I AS SELECT * FROM hafd.%I ORDER BY account_id, account_op_seq_no'
       , 'account_operations_reorder_sorted_' || __arg, 'account_operations_reorder_part_' || __arg );
@@ -880,7 +1162,7 @@ BEGIN
   END IF;
 
   LOCK TABLE hafd.account_operations IN ACCESS EXCLUSIVE MODE;
-  IF pg_relation_size( 'hafd.account_operations' ) / current_setting( 'block_size' )::BIGINT IS DISTINCT FROM _pages THEN
+  IF hive.account_operations_pages() IS DISTINCT FROM _pages THEN
     RAISE EXCEPTION 'hafd.account_operations changed while it was being reordered';
   END IF;
   TRUNCATE hafd.account_operations;
@@ -940,24 +1222,30 @@ LANGUAGE plpgsql VOLATILE
 -- leaves to its caller (hive.account_operations_copyback_method), while the heap is unchanged and the table
 -- has no index: 'sorting' once each 'stage' step is done, 'pending' once each step is done; 'copied' once
 -- the caller has copied the sorted table back (hive.end_account_operations_copyback) while the heap is
--- unchanged since; NULL otherwise.
+-- unchanged since; NULL otherwise. Of the partitioned table, whose sorted ranges become its partitions:
+-- 'staged' once each 'stage' step is done and 'sort' steps are left, 'copying' while 'copy' steps are left to the
+-- caller (hive.start_account_operations_range_copy), 'sorted' once each step is done; 'attached' once the ranges
+-- are its partitions (hive.attach_account_operations_ranges) and the heap is unchanged since.
 CREATE OR REPLACE FUNCTION hive.account_operations_copyback_state()
 RETURNS TEXT
 AS
 $function$
 DECLARE
-  __pages BIGINT := pg_relation_size( 'hafd.account_operations' ) / current_setting( 'block_size' )::BIGINT;
+  __pages BIGINT := hive.account_operations_pages();
   __heap BIGINT;
   __copied BIGINT;
+  __attached BIGINT;
   __stage_steps_left BOOLEAN;
+  __copy_steps_left BOOLEAN;
   __steps_left BOOLEAN;
 BEGIN
   BEGIN
     EXECUTE
       'SELECT max( pages ) FILTER ( WHERE kind = ''heap'' ), max( pages ) FILTER ( WHERE kind = ''copied'' )
-            , bool_or( NOT done ) FILTER ( WHERE kind = ''stage'' ), bool_or( NOT done )
+            , max( pages ) FILTER ( WHERE kind = ''attached'' ), bool_or( NOT done ) FILTER ( WHERE kind = ''stage'' )
+            , bool_or( NOT done ) FILTER ( WHERE kind = ''copy'' ), bool_or( NOT done )
        FROM hafd.account_operations_reorder_steps'
-    INTO __heap, __copied, __stage_steps_left, __steps_left;
+    INTO __heap, __copied, __attached, __stage_steps_left, __copy_steps_left, __steps_left;
   EXCEPTION WHEN undefined_table THEN
     RETURN NULL;
   END;
@@ -965,14 +1253,39 @@ BEGIN
   IF __copied IS NOT NULL THEN
     RETURN CASE WHEN __copied = __pages THEN 'copied' END;
   END IF;
+  IF __attached IS NOT NULL THEN
+    RETURN CASE WHEN __attached = __pages THEN 'attached' END;
+  END IF;
   IF __heap = __pages AND NOT COALESCE( __stage_steps_left, FALSE )
      AND NOT EXISTS( SELECT 1 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass ) THEN
+    IF hive.is_account_operations_partitioned() THEN
+      RETURN CASE WHEN __copy_steps_left THEN 'copying' WHEN __steps_left THEN 'staged' ELSE 'sorted' END;
+    END IF;
     RETURN CASE WHEN __steps_left THEN 'sorting' ELSE 'pending' END;
   END IF;
   RETURN NULL;
 END;
 $function$
 LANGUAGE plpgsql STABLE
+;
+
+-- Lifts the caller's idle-in-transaction, transaction, statement and lock timeouts until its transaction ends, for a
+-- copy of hafd.account_operations' sorted rows driven by the caller, which runs far longer than they are usually set to.
+CREATE OR REPLACE FUNCTION hive.lift_account_operations_copy_timeouts()
+RETURNS VOID
+AS
+$function$
+BEGIN
+  PERFORM set_config( 'idle_in_transaction_session_timeout', '0', TRUE );
+  PERFORM set_config( 'statement_timeout', '0', TRUE );
+  PERFORM set_config( 'lock_timeout', '0', TRUE );
+  -- PostgreSQL 17 and later
+  IF current_setting( 'transaction_timeout', TRUE ) IS NOT NULL THEN
+    PERFORM set_config( 'transaction_timeout', '0', TRUE );
+  END IF;
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
 ;
 
 -- Starts the copy-back of the reorder of hafd.account_operations that hive.proc_restore_indexes left to its
@@ -991,13 +1304,7 @@ RETURNS SETOF TEXT
 AS
 $function$
 BEGIN
-  PERFORM set_config( 'idle_in_transaction_session_timeout', '0', TRUE );
-  PERFORM set_config( 'statement_timeout', '0', TRUE );
-  PERFORM set_config( 'lock_timeout', '0', TRUE );
-  -- PostgreSQL 17 and later
-  IF current_setting( 'transaction_timeout', TRUE ) IS NOT NULL THEN
-    PERFORM set_config( 'transaction_timeout', '0', TRUE );
-  END IF;
+  PERFORM hive.lift_account_operations_copy_timeouts();
   IF EXISTS( SELECT 1 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass ) THEN
     RAISE EXCEPTION 'hafd.account_operations has indexes, its copy-back must run before they are built';
   END IF;
@@ -1046,7 +1353,137 @@ BEGIN
   END LOOP;
   DROP TABLE hafd.account_operations_reorder_staging;
   INSERT INTO hafd.account_operations_reorder_steps( kind, arg, pages, rows, done )
-  VALUES ( 'copied', 0, pg_relation_size( 'hafd.account_operations' ) / current_setting( 'block_size' )::BIGINT, _copied, TRUE );
+  VALUES ( 'copied', 0, hive.account_operations_pages(), _copied, TRUE );
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
+-- Claims a 'copy' step of the reorder of the partitioned hafd.account_operations that hive.proc_restore_indexes left to
+-- its caller ('copying', hive.account_operations_copyback_state) and no session is doing, and creates the table its
+-- range becomes a partition from (hive.create_account_operations_range_table), in the caller's transaction. The caller
+-- then fills it, in the same transaction, by COPY <target_table> FROM STDIN (FORMAT binary, FREEZE), which writes the
+-- rows frozen and sets the visibility map of the pages it fills, fed from COPY ( <source_query> ) TO STDOUT
+-- (FORMAT binary) on another connection, which sorts the range, and ends with hive.end_account_operations_range_copy.
+-- Callers in several sessions sort several ranges at once. For COPY FREEZE, it must be called by a top-level
+-- SELECT, with no cursor open. Lifts the caller's timeouts (hive.lift_account_operations_copy_timeouts).
+-- Returns no row when no step is left to claim.
+CREATE OR REPLACE FUNCTION hive.start_account_operations_range_copy()
+RETURNS TABLE( arg BIGINT, source_query TEXT, target_table TEXT )
+AS
+$function$
+DECLARE
+  __arg BIGINT;
+BEGIN
+  PERFORM hive.lift_account_operations_copy_timeouts();
+  BEGIN
+    EXECUTE
+      'SELECT arg FROM hafd.account_operations_reorder_steps s
+       WHERE kind = ''copy'' AND NOT done
+         AND NOT EXISTS( SELECT 1 FROM hafd.account_operations_reorder_steps WHERE kind = ''stage'' AND NOT done )
+       ORDER BY arg LIMIT 1 FOR UPDATE OF s SKIP LOCKED'
+    INTO __arg;
+  EXCEPTION WHEN undefined_table THEN
+    RETURN;
+  END;
+  IF __arg IS NULL THEN
+    RETURN;
+  END IF;
+
+  -- created outside the block above, whose subtransaction COPY FREEZE would not count as the caller's transaction
+  target_table := hive.create_account_operations_range_table( __arg );
+  arg := __arg;
+  source_query := format( 'SELECT * FROM hafd.%I ORDER BY account_id, account_op_seq_no', 'account_operations_reorder_part_' || __arg );
+  RETURN NEXT;
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
+-- Ends the copy of range _arg that hive.start_account_operations_range_copy started in the caller's transaction, in
+-- which the caller copied _copied rows: marks its step done and drops the staged range. The rows of every range are
+-- checked against the staged ones when they are attached.
+CREATE OR REPLACE FUNCTION hive.end_account_operations_range_copy( in _arg BIGINT, in _copied BIGINT )
+RETURNS VOID
+AS
+$function$
+BEGIN
+  UPDATE hafd.account_operations_reorder_steps SET done = TRUE, rows = _copied WHERE kind = 'copy' AND arg = _arg AND NOT done;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The reorder of hafd.account_operations has no range % left to copy', _arg;
+  END IF;
+  EXECUTE format( 'DROP TABLE hafd.%I', 'account_operations_reorder_part_' || _arg );
+END;
+$function$
+LANGUAGE plpgsql VOLATILE
+;
+
+-- Ends the reorder of the partitioned hafd.account_operations once each of its steps is done ('sorted',
+-- hive.account_operations_copyback_state), in the caller's transaction: drops the table's partitions and empties its
+-- default one, attaches the sorted ranges as its partitions instead, each from its lower to its upper bound (MINVALUE
+-- and MAXVALUE at the ends, so that the partitions cover every account_id, a new account's included), named
+-- account_operations_p<range>, with the default partition's owner and storage options, and records it ('attached'), so
+-- that hive.proc_restore_indexes, CALLed again, goes on with the indexes without reordering. Each attach is a catalog
+-- change: the range's CHECK constraint implies its bounds, and the table has no index or foreign key to build or
+-- check on it, which is checked, as are the heap, unchanged since the reorder started, and the rows, those staged.
+CREATE OR REPLACE FUNCTION hive.attach_account_operations_ranges()
+RETURNS VOID
+AS
+$function$
+DECLARE
+  __default REGCLASS := ( SELECT partdefid::REGCLASS FROM pg_partitioned_table WHERE partrelid = 'hafd.account_operations'::regclass AND partdefid <> 0 );
+  __owner TEXT := ( SELECT pg_get_userbyid( relowner ) FROM pg_class WHERE oid = 'hafd.account_operations'::regclass );
+  __options TEXT[];
+  __leaf REGCLASS;
+  __range RECORD;
+  __sorted TEXT;
+  __start_time TIMESTAMP := clock_timestamp();
+BEGIN
+  IF hive.account_operations_copyback_state() IS DISTINCT FROM 'sorted' THEN
+    RAISE EXCEPTION 'No sorted ranges of hafd.account_operations await their attach (state %)', COALESCE( hive.account_operations_copyback_state(), 'none' );
+  END IF;
+  IF __default IS NULL THEN
+    RAISE EXCEPTION 'hafd.account_operations has no default partition';
+  END IF;
+  IF EXISTS( SELECT 1 FROM pg_constraint WHERE conrelid = 'hafd.account_operations'::regclass AND contype = 'f' ) THEN
+    RAISE EXCEPTION 'hafd.account_operations has foreign keys, which attaching a partition checks by scanning it: attach its ranges before they are added';
+  END IF;
+  PERFORM hive.check_account_operations_copyback(
+    ( SELECT COALESCE( sum( rows ), 0 )::BIGINT FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) ) );
+
+  LOCK TABLE hafd.account_operations IN ACCESS EXCLUSIVE MODE;
+  -- the state, read again under the lock: no session wrote the table since
+  IF hive.account_operations_pages() IS DISTINCT FROM ( SELECT pages FROM hafd.account_operations_reorder_steps WHERE kind = 'heap' ) THEN
+    RAISE EXCEPTION 'hafd.account_operations changed while it was being reordered';
+  END IF;
+
+  SELECT reloptions INTO __options FROM pg_class WHERE oid = __default;
+  FOR __leaf IN SELECT l FROM hive.account_operations_leaves() l WHERE l <> __default LOOP
+    EXECUTE format( 'DROP TABLE %s', __leaf );
+  END LOOP;
+  EXECUTE format( 'TRUNCATE %s', __default );
+
+  FOR __range IN
+    SELECT arg, lower_bound, upper_bound FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) ORDER BY arg
+  LOOP
+    __sorted := 'account_operations_reorder_sorted_' || __range.arg;
+    EXECUTE format( 'ALTER TABLE hafd.account_operations ATTACH PARTITION hafd.%I FOR VALUES FROM ( %s ) TO ( %s )'
+      , __sorted, COALESCE( __range.lower_bound::TEXT, 'MINVALUE' ), COALESCE( __range.upper_bound::TEXT, 'MAXVALUE' ) );
+    EXECUTE format( 'ALTER TABLE hafd.%I DROP CONSTRAINT %I', __sorted, __sorted || '_bounds' );
+    EXECUTE format( 'ALTER TABLE hafd.%I RENAME TO %I', __sorted, 'account_operations_p' || __range.arg );
+    EXECUTE format( 'ALTER TABLE hafd.%I OWNER TO %I', 'account_operations_p' || __range.arg, __owner );
+    IF __options IS NOT NULL THEN
+      EXECUTE format( 'ALTER TABLE hafd.%I SET ( %s )', 'account_operations_p' || __range.arg, array_to_string( __options, ', ' ) );
+    END IF;
+  END LOOP;
+
+  DROP TABLE hafd.account_operations_reorder_staging;
+  INSERT INTO hafd.account_operations_reorder_steps( kind, arg, pages, rows, done )
+  SELECT 'attached', 0, hive.account_operations_pages(), sum( rows ), TRUE
+  FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' );
+  RAISE NOTICE 'Attached % sorted ranges of hafd.account_operations as its partitions in % seconds'
+    , ( SELECT count(*) FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) )
+    , EXTRACT( EPOCH FROM clock_timestamp() - __start_time );
 END;
 $function$
 LANGUAGE plpgsql VOLATILE
@@ -1080,7 +1517,7 @@ BEGIN
   IF _kind = 'stage' THEN
     RAISE NOTICE 'Staged % rows of hafd.account_operations into % account ranges in % seconds'
       , ( SELECT sum( rows ) FROM hafd.account_operations_reorder_steps WHERE kind = 'stage' )
-      , ( SELECT count(*) FROM hafd.account_operations_reorder_steps WHERE kind = 'sort' )
+      , ( SELECT count(*) FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) )
       , EXTRACT( EPOCH FROM clock_timestamp() - __step_time );
   ELSE
     RAISE NOTICE 'Sorted % account ranges of hafd.account_operations in % seconds'
@@ -1120,9 +1557,10 @@ $procedure$
 -- every step but the last, so that only the last one holds back the vacuum horizon for long:
 -- 1. the heap is copied, _pages_per_step pages per transaction, into unlogged staging partitions,
 --    each a range of account_id (hive.prepare_account_operations_reorder);
--- 2. each partition is sorted into an unlogged table of its own, one transaction each;
+-- 2. each partition is sorted into a table of its own, one transaction each;
 -- 3. one transaction truncates hafd.account_operations and appends the sorted tables to it in
---    account_id order (hive.finish_account_operations_reorder).
+--    account_id order (hive.finish_account_operations_reorder), or, when the table is partitioned,
+--    replaces its partitions by the sorted tables (hive.attach_account_operations_ranges).
 -- The steps of 1. and 2. are independent of each other, so sessions running hive.proc_help_restore_indexes
 -- do them alongside this one (hive.do_account_operations_reorder_step); without them, this session does all.
 -- Rows written to hafd.account_operations during the run would be lost, so it must run only while
@@ -1142,10 +1580,16 @@ BEGIN
   CALL hive.proc_stage_and_sort_account_operations( _pages_per_step );
 
   __step_time := clock_timestamp();
-  __pages := ( SELECT pages FROM hafd.account_operations_reorder_steps WHERE kind = 'heap' );
-  PERFORM hive.finish_account_operations_reorder( __pages );
-  COMMIT;
-  RAISE NOTICE 'Copied the sorted hafd.account_operations back in % seconds', EXTRACT( EPOCH FROM clock_timestamp() - __step_time );
+  IF hive.is_account_operations_partitioned() THEN
+    PERFORM hive.attach_account_operations_ranges();
+    PERFORM hive.drop_account_operations_reorder_tables();
+    COMMIT;
+  ELSE
+    __pages := ( SELECT pages FROM hafd.account_operations_reorder_steps WHERE kind = 'heap' );
+    PERFORM hive.finish_account_operations_reorder( __pages );
+    COMMIT;
+    RAISE NOTICE 'Copied the sorted hafd.account_operations back in % seconds', EXTRACT( EPOCH FROM clock_timestamp() - __step_time );
+  END IF;
 
   RAISE NOTICE 'Reordered hafd.account_operations in % seconds', EXTRACT( EPOCH FROM clock_timestamp() - __start_time );
 END;
@@ -1194,8 +1638,18 @@ BEGIN
   __start_time := clock_timestamp();
   -- ADD CONSTRAINT would hold an ACCESS EXCLUSIVE lock for the whole index build, stalling apps that
   -- read the table while the restore runs; CREATE INDEX only takes a SHARE lock, and attaching the
-  -- built index is a catalog change. Constraint definitions beyond columns and INCLUDE take the plain path.
+  -- built index is a catalog change. Constraint definitions beyond columns and INCLUDE take the plain path,
+  -- as does a partitioned table, which cannot attach an index as a constraint, and whose ADD CONSTRAINT attaches
+  -- the partitions' constraints hive.restore_next_account_operations_partition_index built.
   __constraint := regexp_match( _command, '^ALTER TABLE (\S+) ADD CONSTRAINT (\S+) (PRIMARY KEY|UNIQUE) (\([^()]*\)(?: INCLUDE \([^()]*\))?)$' );
+  IF __constraint IS NOT NULL AND ( SELECT relkind = 'p' FROM pg_class WHERE oid = __constraint[1]::regclass ) THEN
+    __constraint := NULL;
+  END IF;
+  IF ( SELECT table_name = 'hafd.account_operations' FROM hafd.indexes_constraints WHERE command = _command LIMIT 1 )
+     AND hive.is_account_operations_partitioned() THEN
+    PERFORM hive.restore_account_operations_partition_indexes(
+      ( SELECT index_constraint_name FROM hafd.indexes_constraints WHERE command = _command LIMIT 1 ), _command );
+  END IF;
   IF __constraint IS NULL THEN
     EXECUTE _command;
   ELSE
@@ -1534,18 +1988,24 @@ LANGUAGE plpgsql VOLATILE
 -- Only its plain indexes go ahead while hive_account_operations_uq1 is built on the reordered table
 -- (hive.is_account_operations_cluster_index_building): CREATE INDEX takes the SHARE lock the build holds,
 -- while the constraints would queue an ACCESS EXCLUSIVE lock behind it, stalling the other index builds.
+-- Of the partitioned table, an index or constraint once each partition has its index
+-- (hive.are_account_operations_partition_indexes_built), when its partitions may get them
+-- (hive.is_account_operations_partition_index_ready): its command then only attaches them.
 CREATE OR REPLACE FUNCTION hive.is_index_restore_ready( in _table_name TEXT, in _index_constraint_name TEXT )
 RETURNS BOOLEAN
 AS
 $function$
-  SELECT _table_name <> 'hafd.account_operations' OR (
+  SELECT _table_name <> 'hafd.account_operations' OR CASE WHEN hive.is_account_operations_partitioned() THEN
+    hive.is_account_operations_partition_index_ready( _index_constraint_name )
+    AND hive.are_account_operations_partition_indexes_built( _index_constraint_name )
+  ELSE (
     _index_constraint_name <> 'hive_account_operations_uq1'
     AND ( NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints
                       WHERE table_name = 'hafd.account_operations' AND index_constraint_name = 'hive_account_operations_uq1'
                         AND status IN ( 'missing', 'creating' ) )
           OR ( EXISTS( SELECT 1 FROM hafd.indexes_constraints
                        WHERE table_name = 'hafd.account_operations' AND index_constraint_name = _index_constraint_name AND is_index )
-               AND hive.is_account_operations_cluster_index_building() ) ) );
+               AND hive.is_account_operations_cluster_index_building() ) ) ) END;
 $function$
 LANGUAGE sql STABLE
 ;
@@ -1608,7 +2068,8 @@ LANGUAGE sql STABLE
 -- of the table queued behind it, for every index build of another session, or deadlock with another
 -- attach: so a table's PK/UNIQUE constraints are built one at a time, and its NOT NULL constraints and
 -- plain indexes only after them, but for hive_account_operations_uq1, which hive.proc_restore_indexes builds
--- and attaches in its own transaction (hive.is_index_restore_ready).
+-- and attaches in its own transaction (hive.is_index_restore_ready). Of the partitioned hafd.account_operations, the
+-- partitions' indexes are claimed first (hive.restore_next_account_operations_partition_index).
 CREATE OR REPLACE FUNCTION hive.restore_next_index( in _table_name TEXT )
 RETURNS BOOLEAN
 AS
@@ -1622,6 +2083,11 @@ BEGIN
       RETURN FALSE;
     END IF;
     __partial_only := TRUE;
+  END IF;
+
+  IF _table_name = 'hafd.account_operations' AND hive.is_account_operations_partitioned()
+     AND hive.restore_next_account_operations_partition_index() THEN
+    RETURN TRUE;
   END IF;
 
   IF NOT __partial_only AND pg_try_advisory_xact_lock( hashtextextended( 'hive.restore_next_index ' || _table_name, 0 ) ) THEN
@@ -1714,7 +2180,13 @@ $procedure$
 -- staged, with hive.account_operations_copyback_state() 'sorting': the caller sorts the ranges
 -- (hive.proc_do_account_operations_reorder_steps( 'sort' )) while it copies the sorted ones back
 -- (hive.start_account_operations_copyback); CALLed again after the caller's copy-back, it goes on with the
--- table's indexes. Must be CALLed outside a transaction block.
+-- table's indexes. The partitioned table's sorted ranges become its partitions instead
+-- (hive.attach_account_operations_ranges), with 'copy' once the caller has sorted the ranges, which the procedure
+-- leaves to it with hive.account_operations_copyback_state() 'copying' (hive.start_account_operations_range_copy);
+-- the indexes of hive_account_operations_uq1 and then of the other indexes are built per partition, by this session
+-- and the helpers at once (hive.restore_next_account_operations_partition_index), and attached on the table.
+-- The partitioned table is reordered by CLUSTER, too, when it has foreign keys, which an attach would check by
+-- scanning each partition. Must be CALLed outside a transaction block.
 CREATE OR REPLACE PROCEDURE hive.proc_restore_indexes( in _table_name TEXT )
 LANGUAGE plpgsql
 AS
@@ -1723,6 +2195,7 @@ DECLARE
   __command TEXT;
   __rewrite BOOLEAN := FALSE;
   __copied BOOLEAN := FALSE;
+  __state TEXT;
   __lock_key BIGINT := hive.index_restore_lock_key( _table_name );
 BEGIN
   PERFORM pg_advisory_lock( __lock_key );
@@ -1733,7 +2206,74 @@ BEGIN
     WHERE table_name = _table_name AND is_index AND NOT is_constraint AND NOT is_foreign_key AND status = 'missing' ), 'none' );
   COMMIT;
 
-  IF _table_name = 'hafd.account_operations' THEN
+  IF _table_name = 'hafd.account_operations' AND hive.is_account_operations_partitioned() THEN
+    __command := hive.missing_account_operations_cluster_index();
+    IF __command IS NOT NULL THEN
+      __state := hive.account_operations_copyback_state();
+      IF __state IS NULL AND hive.account_operations_reorder_method() = 'rewrite'
+         AND NOT EXISTS( SELECT 1 FROM pg_constraint WHERE conrelid = 'hafd.account_operations'::regclass AND contype = 'f' )
+         AND hive.account_operations_reorder_space_suffices() THEN
+        RAISE NOTICE 'Reordering hafd.account_operations by (account_id, account_op_seq_no) into account_id range partitions...';
+        PERFORM hive.prepare_account_operations_reorder( _copy => hive.account_operations_copyback_method() = 'copy' );
+        COMMIT;
+        CALL hive.proc_do_account_operations_reorder_steps( 'stage' );
+        __state := hive.account_operations_copyback_state();
+      END IF;
+
+      IF __state = 'copying' AND hive.account_operations_copyback_method() = 'copy' THEN
+        RAISE NOTICE 'Leaving the sort of the staged ranges of hafd.account_operations to the caller (hive.account_operations_copyback = ''copy'')';
+        PERFORM pg_advisory_unlock( __lock_key );
+        RETURN;
+      END IF;
+      IF __state = 'copying' THEN
+        -- left to a caller that copies them no more: the ranges it did not copy are sorted here
+        UPDATE hafd.account_operations_reorder_steps SET kind = 'sort' WHERE kind = 'copy' AND NOT done;
+        __state := 'staged';
+      END IF;
+      IF __state = 'staged' THEN
+        COMMIT;
+        CALL hive.proc_do_account_operations_reorder_steps( 'sort' );
+        __state := hive.account_operations_copyback_state();
+      END IF;
+      IF __state = 'sorted' THEN
+        PERFORM hive.attach_account_operations_ranges();
+        COMMIT;
+        __state := 'attached';
+      END IF;
+
+      IF __state = 'attached' THEN
+        __rewrite := TRUE;
+        -- lets this session and the helpers build hive_account_operations_uq1 on the partitions
+        -- (hive.is_account_operations_partition_index_ready) and attach it once each has its index
+        PERFORM pg_advisory_lock( hive.account_operations_cluster_index_lock_key() );
+        COMMIT;
+        LOOP
+          IF hive.restore_next_index( _table_name ) THEN
+            COMMIT;
+            CONTINUE;
+          END IF;
+          EXIT WHEN hive.missing_account_operations_cluster_index() IS NULL
+            AND NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints
+                            WHERE table_name = 'hafd.account_operations' AND index_constraint_name = 'hive_account_operations_uq1' AND status = 'creating' );
+          -- helpers are building the last partitions' indexes
+          PERFORM pg_sleep( 1 );
+          COMMIT;
+        END LOOP;
+        PERFORM pg_advisory_unlock( hive.account_operations_cluster_index_lock_key() );
+      ELSIF hive.restore_account_operations_cluster_index() THEN
+        COMMIT;
+        PERFORM hive.cluster_account_operations();
+        COMMIT;
+      END IF;
+    END IF;
+
+    -- in a transaction of its own: dropping the steps locks them, which the helpers read; also what a restore
+    -- interrupted after hive_account_operations_uq1 was attached left behind
+    IF __rewrite OR __command IS NULL THEN
+      PERFORM hive.drop_account_operations_reorder_tables();
+      COMMIT;
+    END IF;
+  ELSIF _table_name = 'hafd.account_operations' THEN
     __command := hive.missing_account_operations_cluster_index();
     IF __command IS NOT NULL AND hive.account_operations_copyback_state() IS NOT DISTINCT FROM 'copied' THEN
       __copied := TRUE;

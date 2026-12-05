@@ -364,7 +364,9 @@ END \$\$
 # needed: the new index is built concurrently next to the old one and swapped in under the same constraint
 # name. On mainnet the index takes about 266 GB and about 12.5 minutes to build with hived stopped (longer
 # while hived syncs). When the constraint is dropped for a massive sync, only the saved restore command is
-# updated, so hive.restore_indexes recreates the new definition.
+# updated, so hive.restore_indexes recreates the new definition. A partitioned hafd.account_operations, which
+# PostgreSQL builds no index of concurrently and attaches no index of as a constraint, is created with the new
+# definition; should it lack it, the constraint is rebuilt in place, the table locked meanwhile.
 migrate_account_operations_uq1() {
   echo
   echo "Checking definition of hafd.hive_account_operations_uq1..."
@@ -380,7 +382,16 @@ migrate_account_operations_uq1() {
     FROM (SELECT 1) AS one
     LEFT JOIN pg_constraint c ON c.conrelid = 'hafd.account_operations'::regclass AND c.conname = 'hive_account_operations_uq1'")
 
-  if [ "$uq1_state" = "outdated" ]; then
+  local partitioned
+  partitioned=$(db_sql "SELECT relkind = 'p' FROM pg_class WHERE oid = 'hafd.account_operations'::regclass")
+  if [ "$uq1_state" = "outdated" ] && [ "$partitioned" = "t" ]; then
+    echo "Rebuilding hafd.hive_account_operations_uq1 of the partitioned hafd.account_operations as ${uq1_definition}, this takes a while..."
+    run_hafd_ddl "
+    DROP INDEX IF EXISTS hafd.hive_account_operations_uq1_new;
+    ALTER TABLE hafd.account_operations DROP CONSTRAINT hive_account_operations_uq1;
+    ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_uq1 ${uq1_definition};
+    "
+  elif [ "$uq1_state" = "outdated" ]; then
     echo "Rebuilding hafd.hive_account_operations_uq1 as ${uq1_definition}, this takes a while..."
     # An interrupted earlier run leaves hive_account_operations_uq1_new behind: invalid when the
     # build itself was interrupted (drop and rebuild it), valid when the swap below failed (reuse it).
@@ -626,7 +637,7 @@ BEGIN
     END IF;
 
     -- Storage options the schema sources set; an option the table already has, maybe tuned by its
-    -- operator, is kept.
+    -- operator, is kept. A partitioned table has none, its partitions have them.
     FOR __table, __option IN VALUES
         ('hafd.contexts', 'vacuum_truncate = false'),
         ('hafd.hive_state', 'vacuum_truncate = false'),
@@ -638,7 +649,7 @@ BEGIN
         IF NOT EXISTS (
             SELECT 1 FROM pg_class c, unnest(c.reloptions) AS o
             WHERE c.oid = __table::regclass AND split_part(o, '=', 1) = split_part(__option, ' ', 1)
-        ) THEN
+        ) AND (SELECT relkind FROM pg_class WHERE oid = __table::regclass) <> 'p' THEN
             EXECUTE format('ALTER TABLE %s SET ( %s )', __table, __option);
         END IF;
     END LOOP;

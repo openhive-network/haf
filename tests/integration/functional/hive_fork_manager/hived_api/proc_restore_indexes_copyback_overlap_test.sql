@@ -3,6 +3,7 @@
 -- transaction, streams each range by COPY ... FREEZE as soon as it is sorted (hive.is_account_operations_range_sorted),
 -- while this session sorts the later ranges beside it, not blocked by the copy-back's lock on the table.
 -- The procedure, CALLed again, builds the indexes on the ordered, frozen table without reordering it again.
+-- On the plain hafd.account_operations of a database created before the table was partitioned (test.make_account_operations_plain).
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -13,6 +14,7 @@ BEGIN
     CREATE EXTENSION IF NOT EXISTS pg_visibility;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    PERFORM test.make_account_operations_plain();
 
     INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
     SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 15000 ) i;
@@ -144,14 +146,7 @@ BEGIN
         UNION ALL
         ( SELECT * FROM hafd.account_operations EXCEPT ALL SELECT * FROM public.account_operations_before )
     ), 'The rows of hafd.account_operations changed';
-    ASSERT NOT EXISTS(
-        SELECT 1 FROM (
-            SELECT account_id, account_op_seq_no
-                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
-            FROM hafd.account_operations WINDOW w AS ( ORDER BY ctid )
-        ) r
-        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
-    ), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
+    ASSERT test.is_account_operations_physically_ordered(), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
     ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ),
         'The reorder left its tables behind';
 END;

@@ -99,14 +99,7 @@ BEGIN
         UNION ALL
         ( SELECT * FROM hafd.account_operations EXCEPT ALL SELECT * FROM public.account_operations_before )
     ), 'The rows of hafd.account_operations changed';
-    ASSERT NOT EXISTS(
-        SELECT 1 FROM (
-            SELECT account_id, account_op_seq_no
-                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
-            FROM hafd.account_operations WINDOW w AS ( ORDER BY ctid )
-        ) r
-        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
-    ), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
+    ASSERT test.is_account_operations_physically_ordered(), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
     ASSERT NOT EXISTS(
         SELECT oid, reltype, relacl::text FROM pg_class WHERE oid = 'hafd.account_operations'::regclass
         EXCEPT

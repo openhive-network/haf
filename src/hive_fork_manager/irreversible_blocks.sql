@@ -145,19 +145,30 @@ CREATE TABLE IF NOT EXISTS hafd.account_operations
     , account_op_seq_no INTEGER NOT NULL --- Operation sequence number specific to given account.
     , operation_id BIGINT NOT NULL --- Id of operation held in hive_opreations table.
     , op_type_id SMALLINT NOT NULL --- Operation type identifier.
-    -- op_type_id is included so a type-filtered, newest-first walk of an account's history is an index-only scan
-    , CONSTRAINT hive_account_operations_uq1 UNIQUE( account_id, account_op_seq_no ) INCLUDE( op_type_id )
     -- Hopefully not needed anymore, let's find out
     --, CONSTRAINT hive_account_operations_uq2 UNIQUE ( account,operation_id )
-);
+) PARTITION BY RANGE ( account_id );
+--Partitioned by account_id ranges, so that the reorder of hived's post-replay index restore attaches its sorted
+--ranges as partitions instead of copying them back into one table, and builds their indexes in parallel
+--(hive.attach_account_operations_ranges). The bounds are chosen per reorder, from a sample of the table, and cover
+--every account_id. The default partition holds the rows until the first reorder, and stays empty after it.
+--A database created before the table was partitioned keeps its plain table, which is reordered by copy-back.
+CREATE TABLE IF NOT EXISTS hafd.account_operations_default PARTITION OF hafd.account_operations DEFAULT;
+--Each index of a partition is named after the table's index it is attached to (hive.account_operations_partition_index_name).
+CREATE UNIQUE INDEX hive_account_operations_uq1_default ON hafd.account_operations_default ( account_id, account_op_seq_no ) INCLUDE ( op_type_id );
+ALTER TABLE hafd.account_operations_default ADD CONSTRAINT hive_account_operations_uq1_default UNIQUE USING INDEX hive_account_operations_uq1_default;
+-- op_type_id is included so a type-filtered, newest-first walk of an account's history is an index-only scan
+ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_uq1 UNIQUE( account_id, account_op_seq_no ) INCLUDE( op_type_id );
 ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_1 FOREIGN KEY (account_id) REFERENCES hafd.accounts(id) NOT VALID;
 ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_2 FOREIGN KEY (operation_id) REFERENCES hafd.operations(id) NOT VALID;
 ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_3 FOREIGN KEY (transacting_account_id) REFERENCES hafd.accounts(id) NOT VALID;
 SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations', '');
+SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations_default', '');
 --The table is insert-only, so autovacuum reaches it only through the insert threshold.
 --At the default scale factor (0.2) that is billions of rows between vacuums on mainnet,
 --leaving newly inserted pages out of the visibility map and forcing heap fetches in index-only scans.
-ALTER TABLE hafd.account_operations SET (autovacuum_vacuum_insert_scale_factor = 0.005);
+--A partitioned table has no storage options: each partition has them, those the reorder attaches copied from the default one.
+ALTER TABLE hafd.account_operations_default SET (autovacuum_vacuum_insert_scale_factor = 0.005);
 --The same holds for the other large insert-only tables: on a live node the default threshold
 --is never reached after a replay, so the pages inserted since stay not-all-visible.
 ALTER TABLE hafd.operations SET (autovacuum_vacuum_insert_scale_factor = 0.005);
@@ -173,15 +184,13 @@ CREATE INDEX IF NOT EXISTS hive_operations_block_num_id_idx ON hafd.operations U
 CREATE INDEX IF NOT EXISTS hive_operations_block_num_trx_in_block_idx ON hafd.operations USING btree (hafd.operation_id_to_block_num(id) ASC NULLS LAST, trx_in_block ASC NULLS LAST, op_type_id);
 CREATE INDEX IF NOT EXISTS hive_operations_op_type_id_block_num ON hafd.operations (op_type_id, hafd.operation_id_to_block_num(id));
 
---Clustering to speedup get_account_history queries (returns ordered set of operations for a specific account)
---Clustering takes 2 hours on a fast system with 4 maintenance works
---Clustering is actually done by hived, and the line below could technically be removed.
---Eventually we need functions on haf side to perform the clustering and make it part
---of adding indexes to the account_operations table to allow for more parallelism.
-CLUSTER hafd.account_operations using hive_account_operations_uq1;
+--hafd.account_operations is kept in (account_id, account_op_seq_no) order to speed up get_account_history queries
+--(an ordered set of operations of one account): hived's post-replay index restore reorders it, and each partition's
+--hive_account_operations_uq1 index is its clustering index. A partitioned table cannot be clustered in a transaction.
 
 --This index is probably only needed for block_explorer queries right now, but maybe useful for other apps,
 --so decided to add here rather than as part of hafbe as it isn't huge.
+CREATE INDEX IF NOT EXISTS hive_account_operations_account_id_op_type_id_idx_default ON hafd.account_operations_default( account_id, op_type_id );
 CREATE INDEX IF NOT EXISTS hive_account_operations_account_id_op_type_id_idx ON hafd.account_operations( account_id, op_type_id );
 
 CREATE INDEX IF NOT EXISTS hive_accounts_block_num_idx ON hafd.accounts USING btree (block_num);

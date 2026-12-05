@@ -40,7 +40,7 @@ LANGUAGE 'plpgsql'
     AS
 $BODY$
 BEGIN
-    -- a few pages per step, so the table is staged, sorted and copied back in many ranges
+    -- a few pages per step, so the table is staged and sorted in many ranges, which become its partitions
     CALL hive.proc_reorder_account_operations( 4 );
 END;
 $BODY$
@@ -78,17 +78,27 @@ BEGIN
         ( SELECT * FROM hafd.account_operations EXCEPT ALL SELECT * FROM public.account_operations_before )
     ), 'The rows of hafd.account_operations changed';
 
-    ASSERT NOT EXISTS(
-        SELECT 1 FROM (
-            SELECT account_id, account_op_seq_no
-                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
-            FROM hafd.account_operations WINDOW w AS ( ORDER BY ctid )
-        ) r
-        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
-    ), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
+    ASSERT test.is_account_operations_physically_ordered(), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
 
-    ASSERT ( SELECT count( DISTINCT xmin::text ) FROM hafd.account_operations ) = 1,
-        'The sorted rows were not copied back in one transaction';
+    -- the sorted ranges become the partitions, in one transaction, and cover every account_id
+    ASSERT ( SELECT count(*) FROM hive.account_operations_leaves() ) > 2, 'The table was not partitioned in many ranges';
+    ASSERT ( SELECT count( DISTINCT xmin::text ) FROM pg_class WHERE oid IN ( SELECT hive.account_operations_leaves() ) AND relname <> 'account_operations_default' ) = 1,
+        'The sorted ranges were not attached in one transaction';
+    ASSERT NOT EXISTS( SELECT 1 FROM hafd.account_operations_default ), 'Rows were left in the default partition';
+    ASSERT ( SELECT string_agg( pg_get_expr( c.relpartbound, c.oid ), ' | ' ORDER BY c.relname ) FROM pg_class c
+             WHERE c.oid IN ( SELECT hive.account_operations_leaves() ) AND c.relname IN ( 'account_operations_default', 'account_operations_p0' ) )
+           ~ '^DEFAULT \| FOR VALUES FROM \(MINVALUE\) TO \(\d+\)$',
+        'The first range does not start at MINVALUE';
+    ASSERT ( SELECT pg_get_expr( c.relpartbound, c.oid ) FROM pg_class c
+             WHERE c.oid IN ( SELECT hive.account_operations_leaves() ) AND c.relname <> 'account_operations_default'
+             ORDER BY substring( c.relname FROM '\d+$' )::INTEGER DESC LIMIT 1 ) ~ 'TO \(MAXVALUE\)$',
+        'The last range does not end at MAXVALUE';
+    ASSERT NOT EXISTS( SELECT 1 FROM pg_constraint WHERE contype = 'c' AND conrelid IN ( SELECT hive.account_operations_leaves() ) ),
+        'The CHECK constraints of the ranges were left on the partitions';
+    ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE oid IN ( SELECT hive.account_operations_leaves() )
+                         AND ( relpersistence <> 'p' OR pg_get_userbyid( relowner ) <> 'hived_group'
+                               OR reloptions IS DISTINCT FROM ARRAY[ 'autovacuum_vacuum_insert_scale_factor=0.005' ] ) ),
+        'A partition is not logged or lacks the owner or storage options of the default one';
 
     ASSERT NOT EXISTS(
         SELECT oid, reltype, relacl::text, reloptions::text FROM pg_class WHERE oid = 'hafd.account_operations'::regclass

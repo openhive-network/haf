@@ -277,3 +277,66 @@ BEGIN
 END;
 $BODY$
 ;
+
+-- Gives hafd.account_operations the plain (not partitioned) layout of a database created before it was
+-- partitioned, which its reorder copies back into: the partitioned table, renamed account_operations_partitioned,
+-- is replaced by a plain one of its columns, under its name, which HAF's functions find it by. The views still read
+-- the partitioned table. Called once the massive sync dropped the table's indexes and foreign keys, which are restored
+-- on the plain table from their saved commands.
+CREATE OR REPLACE FUNCTION test.make_account_operations_plain()
+    RETURNS VOID
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+BEGIN
+    ASSERT NOT EXISTS ( SELECT 1 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass ),
+        'test.make_account_operations_plain needs the indexes of hafd.account_operations dropped';
+    ALTER TABLE hafd.account_operations RENAME TO account_operations_partitioned;
+    CREATE TABLE hafd.account_operations ( LIKE hafd.account_operations_partitioned );
+    ALTER TABLE hafd.account_operations OWNER TO hived_group;
+END;
+$BODY$
+;
+
+-- Whether hafd.account_operations is marked clustered on hive_account_operations_uq1: the plain table on the index,
+-- each partition of the partitioned one on its index of it.
+CREATE OR REPLACE FUNCTION test.is_account_operations_clustered()
+    RETURNS BOOLEAN
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+BEGIN
+    IF ( SELECT relkind <> 'p' FROM pg_class WHERE oid = 'hafd.account_operations'::regclass ) THEN
+        RETURN ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass );
+    END IF;
+    RETURN NOT EXISTS (
+        SELECT 1 FROM pg_partition_tree( 'hafd.account_operations' ) t
+        WHERE t.isleaf AND NOT EXISTS (
+            SELECT 1 FROM pg_index pi JOIN pg_inherits i ON i.inhrelid = pi.indexrelid
+            WHERE pi.indrelid = t.relid AND pi.indisclustered AND i.inhparent = 'hafd.hive_account_operations_uq1'::regclass ) );
+END;
+$BODY$
+;
+
+-- Whether the rows of hafd.account_operations are physically in (account_id, account_op_seq_no) order, in each
+-- partition of the partitioned table.
+CREATE OR REPLACE FUNCTION test.is_account_operations_physically_ordered()
+    RETURNS BOOLEAN
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+BEGIN
+    RETURN NOT EXISTS(
+        SELECT 1 FROM (
+            SELECT account_id, account_op_seq_no
+                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
+            FROM hafd.account_operations WINDOW w AS ( PARTITION BY tableoid ORDER BY ctid )
+        ) r
+        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
+    );
+END;
+$BODY$
+;

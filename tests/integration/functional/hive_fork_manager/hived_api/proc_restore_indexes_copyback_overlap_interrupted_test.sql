@@ -2,6 +2,7 @@
 -- of its chain, as when hived stops: the copy-back has truncated the table and copied the first sorted range
 -- while the later ranges are not sorted yet when its session ends. The table is left as it was, and the
 -- restore, run again as hived runs it, reorders it anew, copies it back and builds each index once, valid.
+-- On the plain hafd.account_operations of a database created before the table was partitioned (test.make_account_operations_plain).
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -11,6 +12,7 @@ BEGIN
     CREATE EXTENSION IF NOT EXISTS dblink;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    PERFORM test.make_account_operations_plain();
 
     INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
     SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 30000 ) i;
@@ -131,21 +133,14 @@ BEGIN
          = ( SELECT count(*) FROM hafd.indexes_constraints
              WHERE table_name = 'hafd.account_operations' AND is_foreign_key = FALSE AND ( is_index OR is_constraint ) ),
         'hafd.account_operations has other indexes than those restored';
-    ASSERT ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass ),
+    ASSERT test.is_account_operations_clustered(),
         'hafd.account_operations is not marked clustered on hive_account_operations_uq1';
     ASSERT NOT EXISTS(
         ( SELECT * FROM public.account_operations_before EXCEPT ALL SELECT * FROM hafd.account_operations )
         UNION ALL
         ( SELECT * FROM hafd.account_operations EXCEPT ALL SELECT * FROM public.account_operations_before )
     ), 'The rows of hafd.account_operations changed';
-    ASSERT NOT EXISTS(
-        SELECT 1 FROM (
-            SELECT account_id, account_op_seq_no
-                 , lag( account_id ) OVER w AS prev_account_id, lag( account_op_seq_no ) OVER w AS prev_account_op_seq_no
-            FROM hafd.account_operations WINDOW w AS ( ORDER BY ctid )
-        ) r
-        WHERE ( prev_account_id, prev_account_op_seq_no ) > ( account_id, account_op_seq_no )
-    ), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
+    ASSERT test.is_account_operations_physically_ordered(), 'hafd.account_operations is not physically ordered by (account_id, account_op_seq_no)';
     ASSERT NOT EXISTS( SELECT 1 FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'account\_operations\_reorder\_%' ),
         'The reorder left its tables behind';
 END;
