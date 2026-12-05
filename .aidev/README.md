@@ -225,8 +225,8 @@ commit the suite image's pinned hived was built from: once the base moves past t
 pin, the tree's SQL may expect what only its own hived does (#620: on the SQL after #595's partitioned
 `hafd.account_operations`, which b89b0e74's hived predates, `test_contexts_compaction`'s
 application processed no block on the pinned hived, and passed on the candidate's).
-Without such a build (a runtime image CI built has none) it runs the pinned ones, and
-the `haf-system/hived-pinned` case says that they are older than the tree's.
+Without such a build it runs the pinned ones, and the `haf-system/hived-pinned` case
+says that they are older than the tree's.
 
 They are built once per source commit, by the image AIDEV already builds from the
 tree (`runtime/Dockerfile.source`, *The test runtime image*), in the testnet build tree
@@ -239,14 +239,26 @@ commit's image has its hash). They reach the suite as the libhfm does, in
 `hfm_functional` suite, unless the pinned hived is the tree's own; otherwise
 `.aidev/fetch-candidate-hived.sh`, the other half of the suite's `prepare` step,
 copies them on the host out of the closest local `aidev-runtime/haf-source` image of
-HEAD or an ancestor whose hash is the tree's, without pulling. A change to hived's
+HEAD or an ancestor whose hash is the tree's, without pulling. When there is none —
+the full slot's runtime is CI's `hive/haf:<commit[:8]>` image whenever CI built one,
+and that image has no testnet hived — it takes them from `/home/hived/bin/` of CI's
+`hive/haf/testnet:<commit[:8]>` image, as `fetch-candidate-libhfm.sh` takes the
+library, pulling it when needed: only for a commit of HEAD whose hived compiled inputs
+are HEAD's and the working tree's, and only when the commit the image was built from
+(its `org.opencontainers.image.revision` label, read from the pulled image's id, since
+CI's tags are mutable) is in the checkout and has those inputs too; they are then
+recorded under the tree's sources hash, and `origin` names the image id and that
+commit. A change to hived's
 inputs with no such build fails that step, naming what it tried, so the suite does not
 run (a `prepare_failure` no-verdict) rather than test the change on a hived that is
 not its own. `run-haf-system.sh` checks the hash again inside the suite: a missing or
 foreign build there is the failing case `haf-system/hived-candidate`, and no test runs.
 When that cannot be told (no changed-files list or base ref, or no history of
 `pinned_hived_commit`), the suite likewise runs the candidate's build when it is there
-and matches, else the pinned hived.
+and matches, else the pinned hived. Git in the suite's container has no history of
+`pinned_hived_commit`, so the prepare step records its own verdict on the pin in
+`test-results/pinned-hived-verdict` (the pin, the tree's sources hash, stale or not),
+which the suite uses for that pin and those sources.
 
 Which hived ran is in every report: a passing `haf-system/hived-candidate` (the image
 and commit it came from, and its sources hash) or `haf-system/hived-pinned` (the suite
