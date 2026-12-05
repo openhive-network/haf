@@ -271,8 +271,10 @@ INDEX_BUILD_WAITS_FOR_SNAPSHOT = (
     "SELECT count(*) FROM pg_stat_activity "
     f"WHERE query ILIKE 'CREATE INDEX CONCURRENTLY%{APP_INDEX}%' AND wait_event_type = 'Lock'"
 )
+# libpq's error text, which the line quotes, ends with a newline and may carry a DETAIL line.
 MONITOR_WAITS_FOR_RECOVERY = re.compile(
-    r"Index monitor is waiting for PostgreSQL to finish starting up or recovering: .*\(failing for (\d+) of"
+    r"Index monitor is waiting for PostgreSQL to finish starting up or recovering: .*?\(failing for (\d+) of",
+    re.DOTALL,
 )
 
 
@@ -300,11 +302,16 @@ def index_monitor_waits_out_recovery() -> bool:
 
 
 def wait_until(
-    condition: Callable[[], bool], what: str, timeout: float = RECOVERY_TIMEOUT_SECONDS
+    condition: Callable[[], bool],
+    what: str | Callable[[], str],
+    timeout: float = RECOVERY_TIMEOUT_SECONDS,
 ) -> None:
     deadline = time.monotonic() + timeout
     while not condition():
-        assert time.monotonic() < deadline, f"{what} within {timeout} seconds"
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"{what if isinstance(what, str) else what()} within {timeout} seconds"
+            )
         time.sleep(0.5)
 
 
@@ -339,6 +346,19 @@ def index_monitor_waited_past_its_budget(log_path: Path) -> bool:
         int(failing_for) >= INDEX_MONITOR_RETRY_BUDGET_SECONDS
         for failing_for in MONITOR_WAITS_FOR_RECOVERY.findall(log)
     )
+
+
+def database_failures_in_log(log_path: Path) -> str:
+    """hived's last log lines about its database connections, for an assertion message."""
+    lines = [
+        line
+        for line in log_path.read_text(errors="replace").splitlines()
+        if "Index monitor" in line
+        or "Transaction controller" in line
+        or "Fatal error" in line
+        or "FATAL" in line
+    ]
+    return "\n".join(lines[-20:])
 
 
 def test_live_sync_index_monitor_survives_postgres_crash_recovery(
@@ -436,7 +456,10 @@ def test_live_sync_index_monitor_survives_postgres_crash_recovery(
         try:
             wait_until(
                 lambda: index_monitor_waited_past_its_budget(hived_log),
-                "the index monitor never waited for the recovery past psql-index-monitor-retry-budget",
+                lambda: (
+                    "the index monitor never waited for the recovery past psql-index-monitor-retry-budget "
+                    f"(hived running: {haf_node.is_running()}); its log:\n{database_failures_in_log(hived_log)}\n"
+                ),
             )
         finally:
             os.kill(startup_pid, signal.SIGCONT)
@@ -449,7 +472,10 @@ def test_live_sync_index_monitor_survives_postgres_crash_recovery(
             "Index monitor reconnected to the database"
             in hived_log.read_text(errors="replace")
         ),
-        "the index monitor never reconnected after the recovery",
+        lambda: (
+            "the index monitor never reconnected after the recovery "
+            f"(hived running: {haf_node.is_running()}); its log:\n{database_failures_in_log(hived_log)}\n"
+        ),
     )
     wait_until(
         lambda: index_status() == ("created", True),
