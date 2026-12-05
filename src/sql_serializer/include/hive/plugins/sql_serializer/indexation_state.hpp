@@ -52,6 +52,7 @@ namespace hive::plugins::sql_serializer {
         , uint32_t index_monitor_retry_budget_seconds = DEFAULT_INDEX_MONITOR_RETRY_BUDGET
         , massive_index_policy index_policy = massive_index_policy::drop_all
         , index_build_deferral build_deferral = index_build_deferral{}
+        , account_operations_recluster_settings recluster_settings = account_operations_recluster_settings{}
         , massive_sync_vacuum::settings vacuum_settings = massive_sync_vacuum::settings{}
         , massive_sync_pacing::settings pacing_settings = massive_sync_pacing::settings{}
       );

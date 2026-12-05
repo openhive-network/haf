@@ -164,6 +164,19 @@ ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_2 
 ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_3 FOREIGN KEY (transacting_account_id) REFERENCES hafd.accounts(id) NOT VALID;
 SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations', '');
 SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations_default', '');
+--One row per partition of hafd.account_operations: its count of inserted rows (hive.account_operations_partition_inserts)
+--and its rows when it was last put in (account_id, account_op_seq_no) order, by the reorder that attached it, by CLUSTER
+--or by its split, so that the rows live sync inserted since, its unclustered tail, are the growth of that count
+--(hive.account_operations_partition_tails). Keyed by the partition's name in hafd, so that a dump carries it over
+--(pg_extension_config_dump in account_operations_partitions.sql, which updates run too).
+--Existing installs get it from hive_fork_manager_update_script_generator.sh
+CREATE TABLE IF NOT EXISTS hafd.account_operations_clustered_partitions (
+      partition_name TEXT NOT NULL
+    , inserted_at_order BIGINT NOT NULL
+    , ordered_rows BIGINT NOT NULL
+    , ordered_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now()
+    , CONSTRAINT pk_hive_account_operations_clustered_partitions PRIMARY KEY ( partition_name )
+);
 --The table is insert-only, so autovacuum reaches it only through the insert threshold.
 --At the default scale factor (0.2) that is billions of rows between vacuums on mainnet,
 --leaving newly inserted pages out of the visibility map and forcing heap fetches in index-only scans.

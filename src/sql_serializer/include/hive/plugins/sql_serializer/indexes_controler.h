@@ -5,6 +5,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <hive/plugins/sql_serializer/account_operations_recluster.hpp>
 #include <hive/plugins/sql_serializer/indexes_interruptor.h>
 
 namespace appbase
@@ -39,7 +40,7 @@ namespace hive::plugins::sql_serializer {
 
   class indexes_controler{
   public:
-    indexes_controler( std::string db_url, uint32_t psql_index_threshold, uint32_t monitor_retry_budget_seconds, massive_index_policy index_policy, index_build_deferral build_deferral, appbase::application& app );
+    indexes_controler( std::string db_url, uint32_t psql_index_threshold, uint32_t monitor_retry_budget_seconds, massive_index_policy index_policy, index_build_deferral build_deferral, account_operations_recluster_settings recluster_settings, appbase::application& app );
     void disable_indexes_depends_on_blocks( uint32_t number_of_blocks_to_insert );
     void enable_indexes();
     bool disable_constraints( uint32_t number_of_blocks_to_insert );
@@ -61,6 +62,7 @@ namespace hive::plugins::sql_serializer {
     const uint32_t _monitor_retry_budget_seconds;
     const massive_index_policy _index_policy;
     const index_build_deferral _build_deferral;
+    const account_operations_recluster_settings _recluster_settings;
     indexes_interruptor _interruptor;
     appbase::application& theApp;
   };

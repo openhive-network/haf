@@ -44,6 +44,7 @@ ADD_LIBRARY(
     operation_stage.cpp
     copy_stream.cpp
     contexts_compactor.cpp
+    account_operations_recluster.cpp
     ${HEADERS}
 )
 
