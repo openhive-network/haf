@@ -46,6 +46,7 @@ $BODY$
 DECLARE
     __partition REGCLASS := ( SELECT tableoid::REGCLASS FROM hafd.account_operations WHERE account_id = 5 LIMIT 1 );
     __candidates RECORD;
+    __lock_wait INTERVAL;
 BEGIN
     ASSERT ( SELECT count(*) FROM public.partitions_after_attach ) > 3, 'The reorder attached too few partitions for the test';
     ASSERT NOT EXISTS( SELECT relid FROM public.partitions_after_attach EXCEPT SELECT relid::OID FROM public.tails_after_attach ),
@@ -70,13 +71,14 @@ BEGIN
         , split_part( current_setting( 'unix_socket_directories' ), ',', 1 ) ) );
     PERFORM dblink_exec( 'reader', 'BEGIN' );
     PERFORM dblink_exec( 'reader', format( 'LOCK TABLE %s IN ACCESS SHARE MODE', __partition ) );
-    ASSERT NOT hive.cluster_account_operations_partition( __partition, interval '100 milliseconds' ),
+    ASSERT hive.cluster_account_operations_partition( __partition, interval '100 milliseconds' ) IS NULL,
         'The CLUSTER did not give up while a reader held the partition';
     ASSERT current_setting( 'lock_timeout' ) = '0', 'The CLUSTER left its lock timeout set';
     PERFORM dblink_exec( 'reader', 'COMMIT' );
     PERFORM dblink_disconnect( 'reader' );
 
-    ASSERT hive.cluster_account_operations_partition( __partition, interval '1 second' ), 'The CLUSTER did not run';
+    __lock_wait := hive.cluster_account_operations_partition( __partition, interval '1 second' );
+    ASSERT __lock_wait >= interval '0' AND __lock_wait < interval '1 second', format( 'The CLUSTER did not run, or reports a lock wait of %s', __lock_wait );
     ASSERT test.is_account_operations_physically_ordered(), 'The clustered partition is not in order';
     ASSERT ( SELECT tail_rows FROM hive.account_operations_partition_tails() WHERE relid = __partition ) = 0,
         'The clustered partition is left with a tail';

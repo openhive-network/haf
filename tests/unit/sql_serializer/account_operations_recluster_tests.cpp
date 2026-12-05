@@ -97,4 +97,41 @@ BOOST_AUTO_TEST_CASE( a_skipped_partition_waits_ever_longer_until_it_is_clustere
   BOOST_CHECK_EQUAL( schedule.skipped( "hafd.account_operations_p1", now ), 1u );
 }
 
+BOOST_AUTO_TEST_CASE( is_off_by_default_and_then_caps_the_partitions_it_clusters_at_2_gb )
+{
+  const account_operations_recluster_settings defaults;
+  BOOST_CHECK( !defaults.is_enabled() );
+  BOOST_CHECK( recluster_schedule( defaults ).to_start( candidates( { "hafd.account_operations_p1" } ), {}, live, now ).empty() );
+
+  // HAF's irreversible head is 3 s old while live; past the default 10 s no CLUSTER starts
+  account_operations_recluster_settings enabled = defaults;
+  enabled.max_concurrent = 1;
+  const recluster_schedule schedule( enabled );
+  BOOST_CHECK( !schedule.is_lagging( std::chrono::seconds( 10 ) ) );
+  BOOST_CHECK( schedule.is_lagging( std::chrono::seconds( 11 ) ) );
+
+  const int64_t gb2 = int64_t( 2048 ) << 20;
+  BOOST_CHECK( !schedule.is_too_large( { "hafd.account_operations_p1", 1, 1, gb2 } ) );
+  BOOST_CHECK( schedule.is_too_large( { "hafd.account_operations_p1", 1, 1, gb2 + 1 } ) );
+}
+
+BOOST_AUTO_TEST_CASE( passes_over_partitions_larger_than_the_cap_unless_it_is_lifted )
+{
+  account_operations_recluster_settings settings = with_cap( 2 );
+  settings.max_partition_bytes = 1'000;
+  // the longest tail is the largest partition, which is left to the split or an operator
+  const std::vector< recluster_schedule::candidate > all{
+    { "hafd.account_operations_p1", 3'000'000, 10'000'000, 1'001 },
+    { "hafd.account_operations_p2", 2'000'000, 10'000'000, 1'000 },
+    { "hafd.account_operations_p3", 1'000'000, 10'000'000, 10 } };
+
+  const recluster_schedule capped( settings );
+  BOOST_CHECK( ( names( capped.to_start( all, {}, live, now ) ) == std::vector< std::string >{ "hafd.account_operations_p2", "hafd.account_operations_p3" } ) );
+
+  settings.max_partition_bytes = 0;
+  const recluster_schedule uncapped( settings );
+  BOOST_CHECK( !uncapped.is_too_large( all[ 0 ] ) );
+  BOOST_CHECK( ( names( uncapped.to_start( all, {}, live, now ) ) == std::vector< std::string >{ "hafd.account_operations_p1", "hafd.account_operations_p2" } ) );
+}
+
 BOOST_AUTO_TEST_SUITE_END()

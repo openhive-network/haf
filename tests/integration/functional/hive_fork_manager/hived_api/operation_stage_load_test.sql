@@ -16,9 +16,9 @@ BEGIN
     INSERT INTO hafd.operation_types
     VALUES
           ( 0, 'hive::protocol::vote_operation', FALSE )
-        , ( 60, 'hive::protocol::stage_test_rare_operation', TRUE )
+        -- a rare virtual type, which the stage once left out
+        , ( 60, 'hive::protocol::hardfork_operation', TRUE )
         , ( 64, 'hive::protocol::producer_reward_operation', TRUE )
-        -- a balance-impacting virtual type that is not among the frequent ones the stage lists by id
         , ( 70, 'hive::protocol::fill_vesting_withdraw_operation', TRUE )
     ;
     INSERT INTO hafd.blocks
@@ -46,7 +46,7 @@ BEGIN
         , attached_committed TEXT
         , view_rows BIGINT
         , view_rows_wrong BIGINT
-        , excluded_type_rows BIGINT
+        , rare_type_rows BIGINT
         , chunk_pages BIGINT
         , all_visible_pages BIGINT
         , visible_not_frozen_pages BIGINT
@@ -90,21 +90,21 @@ BEGIN
     __view := hive.app_attach_staged_operations( 'stage_ctx', 1, 10000 );
     UPDATE public.stage_observations SET attached_committed = __view;
     EXECUTE format( 'UPDATE public.stage_observations SET view_rows = ( SELECT count(*) FROM %s )', __view );
-    -- every operation of blocks 1..10000 of the staged types, with its block's time, and nothing else
+    -- every operation of blocks 1..10000, with its block's time, and nothing else
     EXECUTE format( $SQL$UPDATE public.stage_observations SET view_rows_wrong = ( SELECT count(*) FROM (
         ( SELECT id, block_num, trx_in_block, op_pos, op_type_id, custom_json_type_id, body_value, created_at FROM %1$s
           EXCEPT ALL
           SELECT o.id, b.num, o.trx_in_block, o.op_pos, o.op_type_id, o.custom_json_type_id, o.body_value, b.created_at
           FROM hafd.operations o JOIN hafd.blocks b ON b.num = hafd.operation_id_to_block_num( o.id )
-          WHERE b.num BETWEEN 1 AND 10000 AND o.op_type_id IN ( 0, 64, 70 ) )
+          WHERE b.num BETWEEN 1 AND 10000 )
         UNION ALL
         ( SELECT o.id, b.num, o.trx_in_block, o.op_pos, o.op_type_id, o.custom_json_type_id, o.body_value, b.created_at
           FROM hafd.operations o JOIN hafd.blocks b ON b.num = hafd.operation_id_to_block_num( o.id )
-          WHERE b.num BETWEEN 1 AND 10000 AND o.op_type_id IN ( 0, 64, 70 )
+          WHERE b.num BETWEEN 1 AND 10000
           EXCEPT ALL
           SELECT id, block_num, trx_in_block, op_pos, op_type_id, custom_json_type_id, body_value, created_at FROM %1$s )
     ) d )$SQL$, __view );
-    EXECUTE format( 'UPDATE public.stage_observations SET excluded_type_rows = ( SELECT count(*) FROM %s WHERE op_type_id = 60 )', __view );
+    EXECUTE format( 'UPDATE public.stage_observations SET rare_type_rows = ( SELECT count(*) FROM %s WHERE op_type_id = 60 )', __view );
     UPDATE public.stage_observations SET
           chunk_pages = pg_relation_size( 'hafd.operation_stage_chunk_1' ) / current_setting( 'block_size' )::BIGINT
         , all_visible_pages = ( SELECT count(*) FROM pg_visibility_map( 'hafd.operation_stage_chunk_1' ) WHERE all_visible )
@@ -158,14 +158,15 @@ BEGIN
     ASSERT ( SELECT operation_stage_consumer FROM hafd.contexts WHERE name = 'stage_ctx' ), 'An attach did not make the context a consumer';
     ASSERT __o.planned_first = 1, format( 'The first chunk planned is %s, not the one of blocks 1..10000', __o.planned_first );
 
-    ASSERT __o.loaded_rows = 30000, format( 'The chunk was loaded with %s rows, not the 3 staged operations of each of 10000 blocks', __o.loaded_rows );
+    ASSERT __o.loaded_rows = 40000, format( 'The chunk was loaded with %s rows, not the 4 operations of each of 10000 blocks', __o.loaded_rows );
     ASSERT __o.attached_uncommitted IS NULL, 'A chunk was attached before its load committed';
     ASSERT NOT __o.chunk_visible_uncommitted, 'A chunk table is visible before its load committed';
     ASSERT __o.attached_committed = 'staged_operations_stage_ctx'
         , format( 'The committed chunk was not attached as the context''s view: %s', __o.attached_committed );
-    ASSERT __o.view_rows = 30000, format( 'The view has %s rows', __o.view_rows );
+    ASSERT __o.view_rows = 40000, format( 'The view has %s rows', __o.view_rows );
     ASSERT __o.view_rows_wrong = 0, format( '%s rows of the view differ from hafd.operations', __o.view_rows_wrong );
-    ASSERT __o.excluded_type_rows = 0, 'A rare virtual operation type was staged';
+    -- a quarter of the chunk's rows here; rare by construction in the chain
+    ASSERT __o.rare_type_rows = 10000, format( 'The chunk holds %s rows of a rare virtual operation type, not one per block', __o.rare_type_rows );
 
     ASSERT __o.chunk_pages > 1, 'The chunk is too small to check its visibility map';
     ASSERT __o.not_frozen_tuples = 0, format( 'COPY FREEZE left %s rows of the chunk not frozen', __o.not_frozen_tuples );
@@ -178,7 +179,7 @@ BEGIN
     ASSERT __o.attached_with_chunk_missing IS NULL, 'A range was attached with one of its chunks missing';
     ASSERT __o.planned_second = 10001, format( 'The second chunk planned is %s, not the one of blocks 10001..20000', __o.planned_second );
     ASSERT __o.attached_two_chunks IS NOT NULL, 'A range covered by two chunks was not attached';
-    ASSERT __o.two_chunks_rows = 30000, format( 'The view over two chunks has %s rows, not those of blocks 5001..15000', __o.two_chunks_rows );
+    ASSERT __o.two_chunks_rows = 40000, format( 'The view over two chunks has %s rows, not those of blocks 5001..15000', __o.two_chunks_rows );
     ASSERT __o.planned_past_head IS NULL, format( 'Chunk %s, past HAF''s consistent block, was planned', __o.planned_past_head );
     ASSERT __o.attached_past_head IS NULL, 'A range past the staged chunks was attached';
     ASSERT __o.attached_truncated IS NULL, 'A range was attached over a chunk truncated behind the registry''s back';
@@ -189,8 +190,9 @@ BEGIN
 
     ASSERT ( SELECT array_agg( first_block ORDER BY first_block ) FROM hafd.operation_stage_chunks ) = ARRAY[ 1, 10001 ]
         , 'The registry does not list exactly the two loaded chunks';
-    ASSERT hive.operation_stage_op_types() = ARRAY[ 0, 64, 70 ]::SMALLINT[]
-        , format( 'The staged types are %s', hive.operation_stage_op_types() );
+    ASSERT hive.operation_stage_op_types() = ( SELECT array_agg( id ORDER BY id ) FROM hafd.operation_types )
+       AND hive.operation_stage_op_types() = ARRAY[ 0, 60, 64, 70 ]::SMALLINT[]
+        , format( 'The staged types are %s, not every type', hive.operation_stage_op_types() );
 END;
 $BODY$
 ;
@@ -207,8 +209,8 @@ BEGIN
        AND has_function_privilege( 'hive.operation_stage_take_coverage()', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_hold_key()', 'EXECUTE' )
         , 'hived may not run its stager';
-    -- what hive.operation_stage_create_chunk builds its query from
-    ASSERT hive.operation_stage_op_types() = ARRAY[ 0, 64, 70 ]::SMALLINT[], 'hived reads other staged types';
+    -- what the consumers compare their types with
+    ASSERT hive.operation_stage_op_types() = ARRAY[ 0, 60, 64, 70 ]::SMALLINT[], 'hived reads other staged types';
     -- what the stager's next step reads
     ASSERT hive.operation_stage_next_chunk( 1000000000000, 20000 ) IS NULL, 'hived plans a chunk that is staged or ends past HAF''s consistent block';
 END;
@@ -246,7 +248,7 @@ DECLARE
 BEGIN
     ASSERT __view IS NOT NULL, 'An application cannot attach a staged range of its context';
     EXECUTE format( 'SELECT count(*) FROM %s', __view ) INTO __rows;
-    ASSERT __rows = 29700, format( 'An application reads %s staged rows of blocks 101..10000', __rows );
+    ASSERT __rows = 39600, format( 'An application reads %s staged rows of blocks 101..10000', __rows );
     ASSERT ( SELECT operation_stage_consumer FROM hafd.contexts WHERE name = 'alice_ctx' ), 'An application''s attach did not make its context a consumer';
     ASSERT NOT has_function_privilege( 'hive.operation_stage_create_chunk(integer)', 'EXECUTE' )
        AND NOT has_function_privilege( 'hive.operation_stage_register_chunk(integer,bigint)', 'EXECUTE' )
