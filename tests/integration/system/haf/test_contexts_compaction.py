@@ -2,7 +2,7 @@ import threading
 import time
 from typing import Any, Callable, Tuple
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
@@ -79,6 +79,15 @@ def wait_for_no_older_snapshots(session: Session, deleted_by: str) -> None:
         time.sleep(0.2)
 
 
+# The HAF image's postgresql.conf ends sessions idle in a transaction for over 60 s; the test keeps some idle in one
+# on purpose for longer, across waits bounded by TIMEOUT_SECONDS. The setting is committed so a later ROLLBACK of
+# the held transaction cannot undo it.
+def _without_idle_in_transaction_timeout(connection: Connection) -> Connection:
+    connection.execute(text("SET idle_in_transaction_session_timeout = 0"))
+    connection.commit()
+    return connection
+
+
 def wait_for_log_line(node: Any, matches: Callable[[str], bool], what: str) -> str:
     deadline = time.monotonic() + TIMEOUT_SECONDS
     while True:
@@ -126,15 +135,17 @@ def test_contexts_compaction(
     # Taken before the DELETE below, as applications' sessions or other databases' work may hold them: an older
     # snapshot of the test database and a transaction of another database keep VACUUM FULL from dropping the
     # filler rows. Neither locks hafd.contexts, so neither keeps hived from rewriting it.
-    older_snapshot = session.bind.connect().execution_options(
-        isolation_level="REPEATABLE READ"
-    )
+    older_snapshot = _without_idle_in_transaction_timeout(
+        session.bind.connect()
+    ).execution_options(isolation_level="REPEATABLE READ")
     older_snapshot_pid = older_snapshot.execute(
         text("SELECT pg_backend_pid()")
     ).scalar_one()
-    other_database = create_engine(
-        session.bind.url.set(database="postgres"), poolclass=NullPool
-    ).connect()
+    other_database = _without_idle_in_transaction_timeout(
+        create_engine(
+            session.bind.url.set(database="postgres"), poolclass=NullPool
+        ).connect()
+    )
     other_database_pid = other_database.execute(
         text("SELECT pg_backend_pid() FROM pg_current_xact_id()")
     ).scalar_one()
@@ -159,7 +170,7 @@ def test_contexts_compaction(
 
     try:
         # WHEN another session keeps a lock on the table
-        with session.bind.connect() as holder:
+        with _without_idle_in_transaction_timeout(session.bind.connect()) as holder:
             holder.execute(text("LOCK TABLE hafd.contexts IN ACCESS SHARE MODE"))
             head_while_held = node_under_test.get_last_block_number()
 
