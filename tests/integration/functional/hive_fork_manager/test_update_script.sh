@@ -764,6 +764,17 @@ exec_sql "SELECT hive.app_set_health_function('registry_update_app', 'registry_u
 [ "$(exec_sql "SELECT health_function FROM hafd.applications WHERE name = 'registry_update_app'")" = "registry_update_app.health" ] \
     || { echo "TEST FAILED: hive.app_set_health_function did not record the health function on the updated database"; exit 48; }
 
+printf "\nTEST: Upgrade a database holding chunks of the operation stage, which an earlier version may have loaded with other operation types. The update should drop every chunk and empty the registry.\n"
+prepare_database
+exec_sql "CREATE UNLOGGED TABLE hafd.operation_stage_chunk_1( id BIGINT );
+          INSERT INTO hafd.operation_stage_chunks( first_block, last_block, chunk_table, row_count, bytes, filenode )
+          VALUES ( 1, 10000, 'hafd.operation_stage_chunk_1', 0, 0, pg_relation_filenode( 'hafd.operation_stage_chunk_1' ) );
+          CREATE UNLOGGED TABLE hafd.operation_stage_chunk_10001( id BIGINT );"
+update_database
+[ "$(exec_sql "SELECT count(*) FROM pg_class WHERE relnamespace = 'hafd'::regnamespace AND relname LIKE 'operation\\_stage\\_chunk\\_%'")" = "0" ] \
+    || { echo "TEST FAILED: the update left chunks of the operation stage"; exit 103; }
+check_table_is_empty hafd.operation_stage_chunks
+
 printf "\nTEST: Upgrade a database with registered applications whose hafd.applications requires contexts. The registrations should be kept and a lock-only application registrable afterwards.\n"
 prepare_database
 exec_sql "CREATE SCHEMA lock_only_update_app;

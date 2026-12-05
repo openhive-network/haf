@@ -1279,8 +1279,7 @@ stages the range itself from `hafd.operations`, as it would without the stage. I
 covering the range is missing, not loaded yet (a load is visible only once it commits), past the committed head, being dropped, or
 not vouched for by `hafd.operation_stage_chunks` (truncated, or emptied by a crash); it never waits for `hived`.
 The view has the columns `id`, `block_num`, `trx_in_block`, `op_pos`, `op_type_id`, `custom_json_type_id`, `body_value` and the
-block's `created_at`, with the operations of the types `hive.operation_stage_op_types()` lists: every non-virtual type, the frequent
-virtual ones and those `hive.get_balance_impacting_operations()` reads. Their rows are frozen, so reading them sets no hint bits.
+block's `created_at`, with the operations of every type (`hive.operation_stage_op_types()` lists them). Their rows are frozen, so reading them sets no hint bits.
 Use the view in the calling transaction only: the call locks the chunks against their drop until it ends, and a chunk dropped
 after that drops the view. The call makes the context a consumer of the stage (`hafd.contexts.operation_stage_consumer`): until the
 context is in its `live` stage, attached or detached, `hived` keeps each chunk until the context has passed it, unless the chunks
