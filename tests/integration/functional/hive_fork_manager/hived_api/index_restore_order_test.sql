@@ -1,31 +1,79 @@
--- hive.index_restore_order puts the indexes of one predicate one after another, those of the predicate with
--- the longest definition first, so that the sessions restoring the table build them at once and share
--- their scans of it: the three permlink indexes on comment operations come before an index of another
--- predicate whose definition is longer than the shortest of them. hive.proc_restore_indexes builds them all.
+-- hive.index_restore_order on the indexes of hafd.operations as hafbe registers them with
+-- hive.register_index_dependency, which stores the commands lowercased: the three comment_search_permlink*
+-- indexes, of different predicates, are a group (hive.index_restore_group) of the most work, so the sessions
+-- restoring the table claim them first and one after another, also with hafbe's block search indexes
+-- registered, which read the operation body as well. hive.proc_restore_indexes builds them all.
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
 AS
 $BODY$
 BEGIN
-    CREATE INDEX test_permlink_parent_author ON hafd.operations ( ( body_value ->> 'permlink' ), ( body_value ->> 'parent_author' ) ) WHERE op_type_id = 1;
-    CREATE INDEX test_permlink_author ON hafd.operations ( ( body_value ->> 'permlink' ), ( body_value ->> 'author' ) ) WHERE op_type_id = 1;
-    CREATE INDEX test_permlink ON hafd.operations ( ( body_value ->> 'permlink' ) ) WHERE op_type_id = 1;
-    CREATE INDEX test_voter_author ON hafd.operations ( ( body_value ->> 'voter' ), ( body_value ->> 'author' ) ) WHERE op_type_id = 0;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    CREATE SCHEMA test_app;
+    PERFORM hive.app_create_context( _name => 'hafbe_app', _schema => 'test_app' );
 
-    ASSERT ( SELECT length( command ) FROM hafd.indexes_constraints WHERE index_constraint_name = 'test_voter_author' )
-         > ( SELECT length( command ) FROM hafd.indexes_constraints WHERE index_constraint_name = 'test_permlink' ),
-        'The index of another predicate is not longer than the shortest permlink index';
-    ASSERT ( SELECT length( command ) FROM hafd.indexes_constraints WHERE index_constraint_name = 'test_voter_author' )
-         < ( SELECT length( command ) FROM hafd.indexes_constraints WHERE index_constraint_name = 'test_permlink_parent_author' ),
-        'The index of another predicate is not shorter than the longest permlink index';
+    PERFORM hive.register_index_dependency( 'hafbe_app', $cmd$
+    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink ON hafd.operations USING btree
+    (
+        (body_value ->>'author'),
+        hafd.operation_id_to_block_num(id) DESC
+    )
+    WHERE op_type_id = 1
+    $cmd$ );
+    PERFORM hive.register_index_dependency( 'hafbe_app', $cmd$
+    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink_parent_author ON hafd.operations USING btree
+    (
+        (body_value ->>'author'),
+        (body_value ->>'parent_author'),
+        hafd.operation_id_to_block_num(id) DESC
+    )
+    WHERE op_type_id = 1
+    $cmd$ );
+    PERFORM hive.register_index_dependency( 'hafbe_app', $cmd$
+    CREATE INDEX IF NOT EXISTS hive_operations_comment_search_permlink_author ON hafd.operations USING btree
+    (
+        (body_value ->>'author'),
+        (body_value ->>'permlink')
+    )
+    WHERE op_type_id IN (0, 1, 17, 19, 51, 52, 53, 61, 63, 72, 73)
+    $cmd$ );
 
     CREATE TABLE public.restore_order AS
     SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name ) AS names
+         , NULL::TEXT[] AS names_with_blocksearch
     FROM hafd.indexes_constraints
-    WHERE table_name = 'hafd.operations' AND index_constraint_name LIKE 'test\_%';
+    WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint AND NOT is_foreign_key;
+
+    -- hafbe's blocksearch_indexes
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_vote_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 0$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_comment_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 1$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_comment_parent_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'parent_author'), jsonb_extract_path_text(body_value,'parent_permlink')) WHERE op_type_id = 1$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_delete_comment_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id IN (17, 73)$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_comment_options_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 19$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_author_reward_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 51$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_curation_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 52$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_comment_benefactor_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 63$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_comment_payout_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 61$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_comment_reward_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 53$idx$);
+    PERFORM hive.register_index_dependency('hafbe_app',
+      $idx$CREATE INDEX IF NOT EXISTS hive_operations_effective_vote_author_permlink ON hafd.operations USING btree (jsonb_extract_path_text(body_value,'author'), jsonb_extract_path_text(body_value,'permlink')) WHERE op_type_id = 72$idx$);
+
+    UPDATE public.restore_order SET names_with_blocksearch = (
+        SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name )
+        FROM hafd.indexes_constraints
+        WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint AND NOT is_foreign_key );
 END;
 $BODY$
 ;
@@ -45,18 +93,41 @@ CREATE OR REPLACE PROCEDURE haf_admin_test_then()
 AS
 $BODY$
 DECLARE
-    __names TEXT[] := ( SELECT names FROM public.restore_order );
+    __order RECORD;
+    __trio TEXT[] := ARRAY[ 'hive_operations_comment_search_permlink_author'
+                          , 'hive_operations_comment_search_permlink_parent_author'
+                          , 'hive_operations_comment_search_permlink' ];
 BEGIN
-    ASSERT __names = ARRAY[ 'test_permlink_parent_author', 'test_permlink_author', 'test_permlink', 'test_voter_author' ],
-        format( 'The indexes of one predicate are not restored one after another: %s', __names );
+    SELECT * INTO __order FROM public.restore_order;
+    ASSERT ( SELECT bool_and( command = lower( command ) ) FROM hafd.indexes_constraints
+             WHERE contexts @> ARRAY[ ( SELECT id FROM hafd.contexts WHERE name = 'hafbe_app' ) ] ),
+        'The registered commands are not stored lowercased';
+    ASSERT __order.names[ 1:3 ] = __trio,
+        format( 'The comment_search_permlink indexes are not claimed first and together: %s', __order.names );
+    ASSERT __order.names_with_blocksearch[ 1:3 ] = __trio,
+        format( 'The comment_search_permlink indexes are not claimed first and together beside the block search indexes: %s', __order.names_with_blocksearch );
+    ASSERT __order.names_with_blocksearch[ 4 ] = 'hive_operations_delete_comment_author_permlink',
+        format( 'The block search index of two operation types is not claimed before those of one: %s', __order.names_with_blocksearch );
+
+    ASSERT hive.index_restore_predicate( 'create index a on hafd.operations using btree (id) where op_type_id = 1' ) = 'op_type_id = 1',
+        'No predicate in a lowercase command';
+    ASSERT hive.index_restore_predicate( 'CREATE INDEX a ON hafd.operations USING btree (id) WHERE (op_type_id = 1)' ) = '(op_type_id = 1)',
+        'No predicate in an uppercase command';
     ASSERT hive.index_restore_predicate( 'CREATE INDEX a ON hafd.operations USING btree (id)' ) IS NULL,
         'An index of every row has a predicate';
+    ASSERT hive.index_restore_cost( 'CREATE INDEX a ON hafd.operations USING btree (id) WHERE (op_type_id = ANY (ARRAY[0, 1, 17]))' ) = 3,
+        'The operation types of a predicate as pg_get_indexdef writes it are not counted';
+    ASSERT hive.index_restore_cost( 'create index a on hafd.operations ((body_value ->> ''a''), (body_value ->> ''b'')) where op_type_id in (0, 1)' ) = 4,
+        'The decodes of the operation body are not counted';
+    ASSERT hive.index_restore_cost( 'CREATE INDEX a ON hafd.operations USING btree (id)' ) > hive.index_restore_cost( 'CREATE INDEX a ON hafd.operations USING btree (id) WHERE (op_type_id = ANY (ARRAY[0, 1, 17]))' ),
+        'An index of every row costs no more than a partial one';
+
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints WHERE table_name = 'hafd.operations' AND is_foreign_key = FALSE AND status != 'created' ),
         'Not every index of hafd.operations was restored';
     ASSERT ( SELECT count(*) FROM pg_index i
-             WHERE i.indexrelid IN ( 'hafd.test_permlink_parent_author'::regclass, 'hafd.test_permlink_author'::regclass
-                                   , 'hafd.test_permlink'::regclass, 'hafd.test_voter_author'::regclass ) AND i.indisvalid ) = 4,
-        'A test index of hafd.operations is missing or invalid';
+             WHERE i.indexrelid = ANY( ARRAY( SELECT ( 'hafd.' || n )::regclass FROM unnest( __order.names_with_blocksearch ) n ) ) AND i.indisvalid )
+         = cardinality( __order.names_with_blocksearch ),
+        'An index of hafd.operations is missing or invalid';
 END;
 $BODY$
 ;
