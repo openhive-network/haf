@@ -17,6 +17,11 @@ public:
   /// The block the massive sync ends at; 0 when it is not known.
   using target_reader = std::function< uint32_t() >;
 
+  /// The block a massive sync that starts with a replay ends at. replay_end is the last block the replay applies;
+  /// when hived goes on to a P2P sync after it (replay_ends_sync false), the massive sync ends at network_head, the
+  /// estimate of the network's head, if that is higher, so a block log behind the network does not end pacing early.
+  static uint32_t replay_sync_end( uint32_t replay_end, bool replay_ends_sync, uint32_t network_head );
+
   /// distance 0 never ends pacing.
   massive_sync_release( uint32_t distance, target_reader target );
 

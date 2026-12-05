@@ -1,5 +1,6 @@
 #include <hive/plugins/sql_serializer/massive_sync_release.hpp>
 
+#include <algorithm>
 #include <utility>
 
 namespace hive { namespace plugins { namespace sql_serializer {
@@ -8,6 +9,11 @@ massive_sync_release::massive_sync_release( uint32_t distance, target_reader tar
   : _distance( distance )
   , _target( std::move( target ) )
 {
+}
+
+uint32_t massive_sync_release::replay_sync_end( uint32_t replay_end, bool replay_ends_sync, uint32_t network_head )
+{
+  return replay_ends_sync ? replay_end : std::max( replay_end, network_head );
 }
 
 std::optional< uint32_t > massive_sync_release::reached_target( uint32_t head ) const
