@@ -171,7 +171,7 @@ sandbox:
       env:
         # The HAF image of develop pipeline 186956, pinned by digest, and its
         # full HAF commit, which names the version's directory in the data root.
-        HAF_IMAGE: "registry.gitlab.syncad.com/hive/haf:89bfbe78@sha256:0f6843c806610554411714c335ffb634cc967f909ab94eb5c3ab1c54af7b5286"
+        HAF_IMAGE: "registry.gitlab.syncad.com/hive/haf:pin-89bfbe78@sha256:0f6843c806610554411714c335ffb634cc967f909ab94eb5c3ab1c54af7b5286"
         HAF_VERSION: "89bfbe789932cce33700985cb89f5ee2ca47d849"
         HAF_SHARED_DATA_ROOT: "/haf-pool/aidev-shared-haf"
 
