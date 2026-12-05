@@ -159,9 +159,17 @@ CREATE UNIQUE INDEX hive_account_operations_uq1_default ON hafd.account_operatio
 ALTER TABLE hafd.account_operations_default ADD CONSTRAINT hive_account_operations_uq1_default UNIQUE USING INDEX hive_account_operations_uq1_default;
 -- op_type_id is included so a type-filtered, newest-first walk of an account's history is an index-only scan
 ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_uq1 UNIQUE( account_id, account_op_seq_no ) INCLUDE( op_type_id );
-ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_1 FOREIGN KEY (account_id) REFERENCES hafd.accounts(id) NOT VALID;
-ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_2 FOREIGN KEY (operation_id) REFERENCES hafd.operations(id) NOT VALID;
-ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_3 FOREIGN KEY (transacting_account_id) REFERENCES hafd.accounts(id) NOT VALID;
+--Below PostgreSQL 18 a partitioned table takes no NOT VALID foreign key, and a validated one would be checked by a scan of
+--the whole table each time it is added again, so there the table has none (hive.account_operations_keeps_foreign_keys)
+DO $$
+BEGIN
+  IF current_setting( 'server_version_num' )::INTEGER >= 180000 THEN
+    ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_1 FOREIGN KEY (account_id) REFERENCES hafd.accounts(id) NOT VALID;
+    ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_2 FOREIGN KEY (operation_id) REFERENCES hafd.operations(id) NOT VALID;
+    ALTER TABLE hafd.account_operations ADD CONSTRAINT hive_account_operations_fk_3 FOREIGN KEY (transacting_account_id) REFERENCES hafd.accounts(id) NOT VALID;
+  END IF;
+END
+$$;
 SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations', '');
 SELECT pg_catalog.pg_extension_config_dump('hafd.account_operations_default', '');
 --One row per partition of hafd.account_operations: its count of inserted rows (hive.account_operations_partition_inserts)
