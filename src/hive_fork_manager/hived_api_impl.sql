@@ -1908,8 +1908,8 @@ LANGUAGE plpgsql STABLE
 ;
 
 -- How many partial index builds of a table other than hafd.account_operations hive.restore_next_index runs
--- at once beside those of hive.index_builds_beside_account_operations_reorder, across the table's restore and
--- its helpers, while hive.is_account_operations_copyback_running: the custom setting
+-- at once beside the one build hive.claim_index_build_slot allows, across the table's restore and its helpers,
+-- while hive.is_account_operations_copyback_running: the custom setting
 -- hive.index_builds_beside_account_operations_copyback, 0 when unset, which adds none. The copy-back is one
 -- COPY FREEZE stream that bounds the post-replay restore, and builds beside it read the disks it writes to:
 -- two partial hafd.operations builds beside it made it a fifth slower, so they wait for it by default.
@@ -1935,18 +1935,26 @@ LANGUAGE plpgsql STABLE
 
 -- Whether the caller may build an index of the table now: always for hafd.account_operations and while
 -- hive.is_account_operations_reorder_running is FALSE; otherwise when it takes, until its transaction ends,
--- one of the table's hive.index_builds_beside_account_operations_reorder slots that no other session holds.
+-- one of the table's hive.index_builds_beside_account_operations_reorder slots that no other session holds,
+-- of which only the first while hive.is_account_operations_copyback_running: the copy-back is one stream,
+-- slowed by every build beside it, and the partial builds that may join it have their own slots
+-- (hive.claim_partial_index_build_slot). A build that took another slot before the copy-back started runs on.
 CREATE OR REPLACE FUNCTION hive.claim_index_build_slot( in _table_name TEXT )
 RETURNS BOOLEAN
 AS
 $function$
 DECLARE
   __slot INTEGER;
+  __slots INTEGER;
 BEGIN
   IF _table_name = 'hafd.account_operations' OR NOT hive.is_account_operations_reorder_running() THEN
     RETURN TRUE;
   END IF;
-  FOR __slot IN 1 .. hive.index_builds_beside_account_operations_reorder( _table_name ) LOOP
+  __slots := hive.index_builds_beside_account_operations_reorder( _table_name );
+  IF hive.is_account_operations_copyback_running() THEN
+    __slots := LEAST( __slots, 1 );
+  END IF;
+  FOR __slot IN 1 .. __slots LOOP
     IF pg_try_advisory_xact_lock( hashtextextended( format( 'hive.claim_index_build_slot %s %s', _table_name, __slot ), 0 ) ) THEN
       RETURN TRUE;
     END IF;
@@ -2025,14 +2033,69 @@ $function$
 LANGUAGE sql IMMUTABLE
 ;
 
--- The predicate of a partial index's definition, NULL for an index of every row.
+-- The predicate of a partial index's definition, NULL for an index of every row. The commands are matched
+-- case-insensitively: hive.register_index_dependency stores them lowercased, pg_get_indexdef in upper case.
 CREATE OR REPLACE FUNCTION hive.index_restore_predicate( in _command TEXT )
 RETURNS TEXT
 AS
 $function$
-  SELECT substring( _command FROM '\sWHERE\s(.*)$' );
+  SELECT ( regexp_match( _command, '\swhere\s(.*)$', 'i' ) )[1];
 $function$
 LANGUAGE sql IMMUTABLE
+;
+
+-- An estimate of the work of an index build, relative to the other builds of its table: the rows it reads
+-- times the times it decodes each. The rows: as many operation types as its predicate lists
+-- (op_type_id IN (...), = ANY (ARRAY[...])), one for another predicate, and 1000, above any such list,
+-- for an index of every row; the decodes: one for each reference to the operation body, at least one.
+-- The rows of the operation types are not counted before the build, so each type counts the same.
+CREATE OR REPLACE FUNCTION hive.index_restore_cost( in _command TEXT )
+RETURNS INTEGER
+AS
+$function$
+  SELECT CASE
+           WHEN hive.index_restore_predicate( _command ) IS NULL THEN 1000
+           ELSE COALESCE( cardinality( string_to_array(
+                  ( regexp_match( hive.index_restore_predicate( _command )
+                                , '\mop_type_id\s*(?:in\s*\(|=\s*any\s*\(\s*array\[)([^])]*)', 'i' ) )[1], ',' ) ), 1 )
+         END
+         * GREATEST( 1, ( SELECT count(*)::INTEGER FROM regexp_matches( _command, '\mbody_value\M', 'gi' ) ) );
+$function$
+LANGUAGE sql IMMUTABLE
+;
+
+-- The group of the table's plain index that hive.index_restore_order claims together: the indexes of its
+-- class (hive.index_restore_class) named after the shortest of them, i.e. the index, the one its name
+-- extends with '_...' and every other that extends that one, like an application's
+-- hive_operations_comment_search_permlink, ..._author and ..._parent_author. The group is named by that
+-- shortest name, the index's own when no other names it.
+CREATE OR REPLACE FUNCTION hive.index_restore_group( in _table_name TEXT, in _command TEXT )
+RETURNS TEXT
+AS
+$function$
+  SELECT COALESCE( ( SELECT ic.index_constraint_name FROM hafd.indexes_constraints ic
+                     WHERE ic.table_name = _table_name AND ic.is_index AND NOT ic.is_constraint AND NOT ic.is_foreign_key
+                       AND hive.index_restore_class( ic.command ) = hive.index_restore_class( _command )
+                       AND ( self.name = ic.index_constraint_name OR starts_with( self.name, ic.index_constraint_name || '_' ) )
+                     ORDER BY length( ic.index_constraint_name )
+                     LIMIT 1 ), self.name )
+  FROM ( SELECT ( SELECT index_constraint_name FROM hafd.indexes_constraints
+                  WHERE table_name = _table_name AND command = _command LIMIT 1 ) AS name ) self;
+$function$
+LANGUAGE sql STABLE
+;
+
+-- The estimated work of the table's plain indexes of the class in the group (hive.index_restore_group).
+CREATE OR REPLACE FUNCTION hive.index_restore_group_cost( in _table_name TEXT, in _class INTEGER, in _group TEXT )
+RETURNS INTEGER
+AS
+$function$
+  SELECT sum( hive.index_restore_cost( ic.command ) )::INTEGER FROM hafd.indexes_constraints ic
+  WHERE ic.table_name = _table_name AND ic.is_index AND NOT ic.is_constraint AND NOT ic.is_foreign_key
+    AND hive.index_restore_class( ic.command ) = _class
+    AND ( ic.index_constraint_name = _group OR starts_with( ic.index_constraint_name, _group || '_' ) );
+$function$
+LANGUAGE sql STABLE
 ;
 
 -- The order in which hive.restore_next_index claims the plain indexes of the table, lowest first: an estimate
@@ -2040,20 +2103,22 @@ LANGUAGE sql IMMUTABLE
 -- and the short ones fill in at the end. The build time is not known before the build, so: an index whose
 -- key or predicate reads the operation body, which each row has to be decoded for, first; then an index
 -- of every row of the table; then a partial index, which sorts only the rows its predicate selects
--- (hive.index_restore_class). Within each, the indexes of one predicate (hive.index_restore_predicate) come
--- one after another, so that they are built at once, and their scans of the table are shared: those of the
--- predicate with the longest definition, i.e. a wider key, first; within those, a longer definition first.
+-- (hive.index_restore_class). Within each, the groups of indexes (hive.index_restore_group) one after another,
+-- so that the sessions start a group's builds at once and share their scans of the table
+-- (synchronize_seqscans) and of the rows they decode, the group of the most work first
+-- (hive.index_restore_group_cost, then a hash of its name, which keeps a group together); within a group,
+-- the index of the most work first (hive.index_restore_cost), then the longer definition.
 CREATE OR REPLACE FUNCTION hive.index_restore_order( in _table_name TEXT, in _command TEXT )
 RETURNS INTEGER[]
 AS
 $function$
   SELECT ARRAY[ hive.index_restore_class( _command )
-              , -GREATEST( length( _command ),
-                           ( SELECT max( length( ic.command ) ) FROM hafd.indexes_constraints ic
-                             WHERE ic.table_name = _table_name AND ic.is_index AND NOT ic.is_constraint AND NOT ic.is_foreign_key
-                               AND hive.index_restore_class( ic.command ) = hive.index_restore_class( _command )
-                               AND hive.index_restore_predicate( ic.command ) IS NOT DISTINCT FROM hive.index_restore_predicate( _command ) ) )
-              , -length( _command ) ];
+              , -COALESCE( hive.index_restore_group_cost( _table_name, hive.index_restore_class( _command ), g.name )
+                         , hive.index_restore_cost( _command ) )
+              , hashtext( COALESCE( g.name, _command ) )
+              , -hive.index_restore_cost( _command )
+              , -length( _command ) ]
+  FROM ( SELECT hive.index_restore_group( _table_name, _command ) AS name ) g;
 $function$
 LANGUAGE sql STABLE
 ;
@@ -2201,7 +2266,12 @@ BEGIN
   PERFORM pg_advisory_lock( __lock_key );
   PERFORM hive.reset_interrupted_index_restores( _table_name );
   RAISE NOTICE 'Index build order of %: %', _table_name, COALESCE( (
-    SELECT string_agg( index_constraint_name, ', ' ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name )
+    SELECT string_agg( format( '%s (class %s, group %s of cost %s, cost %s)', index_constraint_name
+                             , hive.index_restore_class( command ), hive.index_restore_group( table_name, command )
+                             , hive.index_restore_group_cost( table_name, hive.index_restore_class( command )
+                                                            , hive.index_restore_group( table_name, command ) )
+                             , hive.index_restore_cost( command ) )
+                     , ', ' ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name )
     FROM hafd.indexes_constraints
     WHERE table_name = _table_name AND is_index AND NOT is_constraint AND NOT is_foreign_key AND status = 'missing' ), 'none' );
   COMMIT;
