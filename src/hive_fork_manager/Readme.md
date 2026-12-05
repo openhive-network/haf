@@ -598,25 +598,44 @@ are the partition's unclustered tail (`hive.account_operations_partition_tails()
 or `pg_stat_reset`; a tail then counts the rows inserted since. The table is not dumped, as it names the partitions
 by OID: a restored database, or one created before it, counts its partitions as ordered from `hived`'s first check.
 
-`hived`'s index monitor (`haf_monitor`), which runs only in live sync, checks every 10 seconds for partitions whose
-tail is at least `psql-account-operations-recluster-tail-percent` (10 by default) percent of the rows they had when
-ordered and at least `psql-account-operations-recluster-min-tail-rows` (1,000,000) rows
+`hived`'s index monitor (`haf_monitor`), which runs only in live sync, can re-cluster them. It is off by default
+(`psql-account-operations-recluster-threads` 0), as explained below; with it on, it checks every 10 seconds for
+partitions whose tail is at least `psql-account-operations-recluster-tail-percent` (10 by default) percent of the
+rows they had when ordered and at least `psql-account-operations-recluster-min-tail-rows` (1,000,000) rows
 (`hive.account_operations_partitions_to_cluster`). It runs
 `hive.cluster_account_operations_partition( partition, lock_timeout )` for each, the longest tails first, on a
-thread and connection of its own, at most `psql-account-operations-recluster-threads` at once (one for every 4 of
-`hived`'s hardware threads by default, 8 on 32; `0` turns it off). `hived` logs each one
-(`Clustering hafd.account_operations_p12: N rows inserted since it was ordered, ...` and
-`Clustered hafd.account_operations_p12 in S s`). A `CLUSTER` takes an `ACCESS EXCLUSIVE` lock on its partition,
+thread and connection of its own, at most `psql-account-operations-recluster-threads` at once. A partition larger
+than `psql-account-operations-recluster-max-partition-mb` (2048 by default, indexes included; `0` lifts the cap) is
+not clustered automatically: `hived` logs it once (`Not clustering hafd.account_operations_p12: its N MB are over
+...`), and it is left to `hive.split_account_operations_partition` or an operator. `hived` logs each `CLUSTER` with
+the partition's size and HAF's irreversible lag at its start
+(`Clustering hafd.account_operations_p12: N rows inserted since it was ordered, ...; HAF's irreversible head is A s old`)
+and, at its end, its duration, the rows it sorted, how long it waited for its lock and the irreversible lag then
+(`Clustered hafd.account_operations_p12 in S s: R rows, W ms waiting for its lock; HAF's irreversible head was A s old
+at its start and B s at its end`). `hive.cluster_account_operations_partition` returns that lock wait, or `NULL` when
+the lock was not granted in time. A `CLUSTER` takes an `ACCESS EXCLUSIVE` lock on its partition,
 which every read of the partition, e.g. an account history query of HAfAH, and `hived`'s writes into it wait for until
 it ends, while the other partitions stay readable. Since `hived` writes a block's rows into the partitions of their
 accounts, a `CLUSTER` holds its writes back for its whole length: the blocks it syncs meanwhile wait in its queue
-(`psql-wal-queue-depth`, about 5 minutes of blocks by default) and are written once the `CLUSTER` ends. The `CLUSTER` waits at most 1 s for its lock, so that the sessions queued behind it are not held for longer; a
+(`psql-wal-queue-depth`, about 5 minutes of blocks by default) and are written once the `CLUSTER` ends, so the lag
+logged at its end is about the most HAF's irreversible head fell behind. The `CLUSTER` waits at most 1 s for its lock, so that the sessions queued behind it are not held for longer; a
 partition whose lock is not granted then is tried again 10 s later, a delay that doubles with each consecutive skip
 up to 10 minutes. No `CLUSTER` starts while HAF's irreversible head (`hive.irreversible_head_age()`) is older than
-`psql-account-operations-recluster-max-lag` (60 s), so that `hived` first catches up, e.g. after the `CLUSTER`s
+`psql-account-operations-recluster-max-lag` (10 s), so that `hived` first catches up, e.g. after the `CLUSTER`s
 before. A `CLUSTER` rewrites the partition and rebuilds its indexes: 40 s for 2.3 GB of rows and 1.7 GB of indexes, a tenth
 of them out of order, with PostgreSQL 18 on a 32-thread host, so about 3 minutes for a mainnet partition of about 8 GB. `CLUSTER hafd.account_operations_p12;` does the same by hand.
 `CLUSTER` on the table itself processes the partitions one after another.
+
+The defaults aim at keeping HAF's irreversible head at most 30 s behind: a `CLUSTER` starts at most 10 s behind, and
+at the rate above one of 2 GB takes about 20 s. That rate was measured on an idle local database, not on a live
+mainnet node, whose partitions of about 8 GB are all over the cap, so the feature stays off until a measurement on a
+live node, read from the log lines above, confirms the bound or sets other defaults. Turn it on with
+`psql-account-operations-recluster-threads` 1: `CLUSTER`s running at once each hold `hived`'s writes back, and one
+started while another runs can extend the stall past the bound. hived does not defer a partition's inserts while it
+is clustered: it writes each block's rows of all tables in one statement (`hive.push_block`, and
+`hive.set_irreversible` when it turns irreversible), and HAF's consistent block vouches for every row of the blocks
+up to it, so holding back one partition's rows would either leave the history of its accounts behind a block HAF
+reports as complete, or need a side table merged in afterwards under the same lock.
 
 `hive.split_account_operations_partition( partition, parts )` splits a partition that grew too large into `parts`
 partitions of about the same number of rows, at account-id quantiles of a sample of it, in one transaction, and

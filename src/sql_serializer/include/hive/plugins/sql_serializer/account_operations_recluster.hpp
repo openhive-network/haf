@@ -19,7 +19,8 @@ namespace hive { namespace plugins { namespace sql_serializer {
 
 struct account_operations_recluster_settings
 {
-  // psql-account-operations-recluster-threads: CLUSTERs running at once, each on a connection of its own; 0 disables
+  // psql-account-operations-recluster-threads: CLUSTERs running at once, each on a connection of its own; 0 disables.
+  // Off by default: no measurement of a live mainnet node bounds the irreversible lag a CLUSTER causes yet.
   uint32_t max_concurrent = 0;
   // psql-account-operations-recluster-tail-percent: a partition's unclustered tail, in percent of the rows it had when
   // it was last ordered, from which it is re-clustered
@@ -27,19 +28,21 @@ struct account_operations_recluster_settings
   // psql-account-operations-recluster-min-tail-rows: and in rows, so that small partitions are not re-clustered over and over
   uint64_t min_tail_rows = 1'000'000;
   // psql-account-operations-recluster-max-lag: no CLUSTER starts while HAF's irreversible head is older than this
-  std::chrono::seconds max_lag{ 60 };
+  std::chrono::seconds max_lag{ 10 };
+  // psql-account-operations-recluster-max-partition-mb: partitions larger than this, indexes included, are left to
+  // hive.split_account_operations_partition or an operator; 0 lifts the cap. A CLUSTER of 4 GB took 40 s locally, so
+  // 2 GB keeps one to about 20 s, which with max_lag stays within 30 s of irreversible lag.
+  uint64_t max_partition_bytes = 2048ull << 20;
   // how long a CLUSTER waits for its lock on the partition, holding back every read and write of it meanwhile
   std::chrono::milliseconds lock_timeout{ 1'000 };
 
   bool is_enabled() const { return max_concurrent > 0; }
-  /// One CLUSTER for every 4 hardware threads, at least one.
-  static uint32_t default_max_concurrent();
 };
 
 /**
  * Which partitions of hafd.account_operations the monitor starts re-clustering at a poll, from those whose tail passed
  * the threshold (hive.account_operations_partitions_to_cluster): none while hived lags, as many as the cap leaves to
- * those that run, longest tails first. A partition whose CLUSTER did not get its lock is retried after a delay that
+ * those that run, longest tails first, none larger than max_partition_bytes. A partition whose CLUSTER did not get its lock is retried after a delay that
  * doubles with each consecutive skip, up to MAX_RETRY_DELAY.
  */
 class recluster_schedule
@@ -50,6 +53,8 @@ public:
     std::string partition;
     int64_t tail_rows = 0;
     int64_t ordered_rows = 0;
+    // pg_total_relation_size of the partition
+    int64_t bytes = 0;
   };
 
   static constexpr std::chrono::seconds FIRST_RETRY_DELAY{ 10 };
@@ -59,6 +64,8 @@ public:
 
   /// lag: the age of HAF's irreversible head, none when HAF has no block yet. candidates come longest tail first.
   bool is_lagging( const std::optional< std::chrono::seconds >& lag ) const;
+  /// Too large for an automatic CLUSTER to keep within the bound on hived's stall.
+  bool is_too_large( const candidate& c ) const;
   std::vector< candidate > to_start( const std::vector< candidate >& candidates, const std::set< std::string >& running,
                                      const std::optional< std::chrono::seconds >& lag, fc::time_point now ) const;
 
@@ -113,6 +120,7 @@ private:
 
   void join_finished();
   void log_lag( const std::optional< std::chrono::seconds >& lag );
+  void log_too_large( const std::vector< recluster_schedule::candidate >& candidates );
 
   const std::string _db_url;
   const account_operations_recluster_settings _settings;
@@ -120,6 +128,8 @@ private:
   std::shared_ptr< shared_state > _state;
   std::map< std::string, std::thread > _threads;
   bool _was_lagging = false;
+  // the partitions logged as too large, so that each is logged once while it stays so
+  std::set< std::string > _too_large;
 };
 
 } } } // namespace hive::plugins::sql_serializer

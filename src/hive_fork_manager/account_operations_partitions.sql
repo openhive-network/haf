@@ -98,13 +98,16 @@ LANGUAGE plpgsql VOLATILE
 -- CLUSTER of partition _partition of hafd.account_operations on its clustering index, recorded as ordered
 -- (hafd.account_operations_clustered_partitions). The ACCESS EXCLUSIVE lock it takes on the partition, which every
 -- read and write of the partition then waits for until the transaction ends, is waited for at most _lock_timeout:
--- returns FALSE without clustering when it is not granted by then, TRUE once the partition is clustered.
+-- returns NULL without clustering when it is not granted by then, and once the partition is clustered how long the
+-- lock was waited for.
 CREATE OR REPLACE FUNCTION hive.cluster_account_operations_partition( _partition REGCLASS, _lock_timeout INTERVAL )
-RETURNS BOOLEAN
+RETURNS INTERVAL
 AS
 $function$
 DECLARE
   __lock_timeout TEXT := current_setting( 'lock_timeout' );
+  __lock_requested TIMESTAMPTZ;
+  __lock_wait INTERVAL;
 BEGIN
   IF NOT EXISTS( SELECT 1 FROM pg_inherits WHERE inhparent = 'hafd.account_operations'::regclass AND inhrelid = _partition ) THEN
     RAISE EXCEPTION '% is no partition of hafd.account_operations', _partition;
@@ -115,10 +118,12 @@ BEGIN
 
   BEGIN
     PERFORM set_config( 'lock_timeout', ceil( EXTRACT( EPOCH FROM _lock_timeout ) * 1000 )::BIGINT::TEXT, TRUE );
+    __lock_requested := clock_timestamp();
     EXECUTE format( 'LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', _partition );
+    __lock_wait := clock_timestamp() - __lock_requested;
   EXCEPTION WHEN lock_not_available THEN
     PERFORM set_config( 'lock_timeout', __lock_timeout, TRUE );
-    RETURN FALSE;
+    RETURN NULL;
   END;
   PERFORM set_config( 'lock_timeout', __lock_timeout, TRUE );
 
@@ -128,7 +133,7 @@ BEGIN
   PERFORM hive.record_account_operations_partition_order(
       _partition, hive.account_operations_partition_inserts( _partition )
     , ( SELECT GREATEST( reltuples, 0 )::BIGINT FROM pg_class WHERE oid = _partition ) );
-  RETURN TRUE;
+  RETURN __lock_wait;
 END;
 $function$
 LANGUAGE plpgsql VOLATILE

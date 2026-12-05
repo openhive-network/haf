@@ -25,6 +25,10 @@ CLUSTERING_LINE = re.compile(
     r"Clustering (hafd\.account_operations_\S+): (\d+) rows inserted since it was ordered"
 )
 CLUSTERED_LINE = re.compile(r"Clustered (hafd\.account_operations_\S+) in ")
+CLUSTERED_STALL = re.compile(
+    r"Clustered hafd\.account_operations_\S+ in \S+ s: (\d+) rows, (\d+) ms waiting for its lock; "
+    r"HAF's irreversible head was (\d+) s old at its start and (\d+) s at its end"
+)
 
 
 # test-tools' NodeConfig has no member for the options, so they go to hived on the command line. The class is built
@@ -138,6 +142,12 @@ def test_live_sync_reclusters_account_operations_partitions(haf_node: HafNode) -
     ]
     assert running and all(n == 1 for n in running), (
         f"more CLUSTERs ran at once than psql-account-operations-recluster-threads: {running}"
+    )
+    stalls = CLUSTERED_STALL.findall(log)
+    assert stalls, "hived logged no rows, lock wait and irreversible lag of the CLUSTER"
+    rows, lock_wait_ms, _, _ = (int(n) for n in stalls[0])
+    assert rows > 0 and lock_wait_ms < 1000, (
+        f"the CLUSTER logged {rows} rows and a lock wait of {lock_wait_ms} ms"
     )
 
     ordered_at, ordered_rows = haf_node.query_row(
