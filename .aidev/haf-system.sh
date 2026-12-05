@@ -58,7 +58,7 @@ rc=0
 # AIDEV reads every *.xml under the suite's artifacts as junit, so pytest's own report, whose ids
 # lack the haf-system:: prefix known_failures.txt pardons, must not end in .xml.
 raw_junit="$out/pytest.junit"
-# The binaries and HELPY_* settings are CI's (ci_common.sh, .gitlab-ci.yml haf_system_tests), and
+# The binaries and HIVEIO_COMMUNICATION_* settings are CI's (ci_common.sh, .gitlab-ci.yml haf_system_tests), and
 # so is the live-mode timeout (.gitlab-ci.yml's global variables; test_tools defaults to 30 s).
 # A node that takes longer than one block interval (3 s) to start leaves witness production
 # disabled, so the network's first block waits for InitNode's stale-production slot, which
@@ -69,7 +69,8 @@ env PYTHONPATH="$src/tests/integration/haf-local-tools" PYTHONDONTWRITEBYTECODE=
     HIVED_PATH="$bin/hived" CLI_WALLET_PATH="$bin/cli_wallet" \
     GET_DEV_KEY_PATH="$bin/get_dev_key" COMPRESS_BLOCK_LOG_PATH="$bin/compress_block_log" \
     BLOCK_LOG_UTIL_PATH="$bin/block_log_util" OP_BODY_FILTER_PATH="$bin/op_body_filter" \
-    HELPY_COMMUNICATION_MAX_RETRIES=15 HELPY_COMMUNICATION_PERIOD_BETWEEN_RETRIES_SECS=10 \
+    HIVEIO_COMMUNICATION_TIMEOUT_SECS=30 HIVEIO_COMMUNICATION_MAX_RETRIES=10 \
+    HIVEIO_COMMUNICATION_PERIOD_BETWEEN_RETRIES_SECS=0.2 \
     "$venv/bin/python" -m pytest -p no:cacheprovider --junitxml "$raw_junit" \
     -n "${HAF_SYSTEM_JOBS:-4}" -m "not mirrornet" "${tests[@]}" || rc=$?
 
