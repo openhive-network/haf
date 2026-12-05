@@ -42,6 +42,8 @@ ALTER TABLE hafd.operations OWNER TO hived_group;
 ALTER TABLE hafd.transactions_multisig OWNER TO hived_group;
 ALTER TABLE hafd.accounts OWNER TO hived_group;
 ALTER TABLE hafd.account_operations OWNER TO hived_group;
+-- a database created before hafd.account_operations was partitioned has no default partition
+ALTER TABLE IF EXISTS hafd.account_operations_default OWNER TO hived_group;
 ALTER TABLE hafd.hive_state OWNER TO hived_group;
 ALTER TABLE hafd.blocks_reversible OWNER TO hived_group;
 ALTER TABLE hafd.transactions_reversible OWNER TO hived_group;
@@ -200,15 +202,30 @@ GRANT EXECUTE ON FUNCTION
     , hive.account_operations_copyback_method()
     , hive.account_operations_reorder_space_suffices()
     , hive.drop_account_operations_reorder_tables()
-    , hive.prepare_account_operations_reorder( in _pages_per_step INTEGER )
+    , hive.is_account_operations_partitioned()
+    , hive.account_operations_leaves()
+    , hive.account_operations_pages()
+    , hive.account_operations_partition_index_name( _partition REGCLASS, _index_constraint_name TEXT )
+    , hive.account_operations_partition_index_commands( _partition REGCLASS, _index_constraint_name TEXT, _command TEXT, _concurrently BOOLEAN )
+    , hive.is_account_operations_partition_index_built( _partition REGCLASS, _index_constraint_name TEXT )
+    , hive.restore_account_operations_partition_indexes( _index_constraint_name TEXT, _command TEXT )
+    , hive.are_account_operations_partition_indexes_built( _index_constraint_name TEXT )
+    , hive.is_account_operations_partition_index_ready( _index_constraint_name TEXT )
+    , hive.restore_next_account_operations_partition_index()
+    , hive.prepare_account_operations_reorder( in _pages_per_step INTEGER, in _copy BOOLEAN )
+    , hive.create_account_operations_range_table( in _arg BIGINT )
     , hive.do_account_operations_reorder_step( in _kind TEXT )
     , hive.truncate_account_operations_for_copyback( in _pages BIGINT )
     , hive.check_account_operations_copyback( in _copied BIGINT )
     , hive.finish_account_operations_reorder( in _pages BIGINT )
     , hive.account_operations_copyback_state()
+    , hive.lift_account_operations_copy_timeouts()
     , hive.start_account_operations_copyback()
     , hive.is_account_operations_range_sorted( in _sorted_table TEXT )
     , hive.end_account_operations_copyback( in _copied BIGINT )
+    , hive.start_account_operations_range_copy()
+    , hive.end_account_operations_range_copy( in _arg BIGINT, in _copied BIGINT )
+    , hive.attach_account_operations_ranges()
     , hive.index_restore_lock_key( in _table_name TEXT )
     , hive.account_operations_cluster_index_lock_key()
     , hive.is_advisory_lock_granted( in _key BIGINT )
@@ -295,6 +312,7 @@ GRANT EXECUTE ON FUNCTION
     , hive.are_any_indexes_missing()
     , hive.finalizing_contexts( _head_distance INTEGER )
     , hive.missing_index_builds( _head_distance INTEGER, _max_deferral INTERVAL )
+    , hive.concurrent_index_build_commands( _table_name TEXT, _index_constraint_name TEXT, _command TEXT )
     , hive.massive_sync_contexts()
     , hive.massive_sync_pacing_contexts()
     , hive.operation_stage_chunk_of( _block_num INTEGER )

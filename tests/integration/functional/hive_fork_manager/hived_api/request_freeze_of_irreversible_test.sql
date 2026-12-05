@@ -29,8 +29,8 @@ BEGIN
         FROM pg_class
         WHERE relnamespace = 'hafd'::REGNAMESPACE
           AND reloptions @> ARRAY['autovacuum_vacuum_insert_scale_factor=0.005']
-    ) = ARRAY[ 'account_operations', 'blocks', 'operations', 'transactions' ]
-    , 'large insert-only irreversible tables should have a small autovacuum insert scale factor';
+    ) = ARRAY[ 'account_operations_default', 'blocks', 'operations', 'transactions' ]
+    , 'large insert-only irreversible tables, or their partitions, should have a small autovacuum insert scale factor';
 END;
 $BODY$
 ;

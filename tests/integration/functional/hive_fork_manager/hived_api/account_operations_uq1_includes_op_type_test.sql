@@ -51,7 +51,7 @@ $BODY$
 BEGIN
     PERFORM assert_uq1_definition( 'after restore' );
 
-    ASSERT ( SELECT indisclustered FROM pg_index WHERE indexrelid = 'hafd.hive_account_operations_uq1'::regclass )
+    ASSERT test.is_account_operations_clustered()
          , 'hafd.account_operations is not clustered on hive_account_operations_uq1 after restore';
 
     BEGIN

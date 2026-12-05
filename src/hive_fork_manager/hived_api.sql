@@ -400,7 +400,8 @@ $BODY$
 ;
 
 -- The tables hived vacuums itself during a massive sync, the VACUUM it runs on each, and its heap size in pages.
--- hafd.account_operations is not frozen: its reorder after the sync rewrites it frozen.
+-- hafd.account_operations is not frozen: its reorder after the sync rewrites it frozen. Each partition of a partitioned
+-- hafd.account_operations is listed, as only they have a heap and storage options.
 CREATE OR REPLACE FUNCTION hive.massive_sync_vacuums()
     RETURNS TABLE( table_name TEXT, vacuum_cmd TEXT, heap_pages BIGINT )
     LANGUAGE sql
@@ -411,11 +412,13 @@ $BODY$
           t.table_name
         , format( 'VACUUM (%s) hafd.%I', t.options, t.table_name )
         , pg_relation_size( format( 'hafd.%I', t.table_name )::REGCLASS ) / current_setting( 'block_size' )::BIGINT
-    FROM ( VALUES
+    FROM (
+        VALUES
           ( 'operations', 'FREEZE, TRUNCATE false' )
         , ( 'transactions', 'FREEZE, TRUNCATE false' )
         , ( 'blocks', 'FREEZE, TRUNCATE false' )
-        , ( 'account_operations', 'TRUNCATE false' )
+        UNION ALL
+        SELECT c.relname::TEXT, 'TRUNCATE false' FROM hive.account_operations_leaves() l JOIN pg_class c ON c.oid = l
     ) AS t( table_name, options );
 $BODY$
 ;
@@ -932,6 +935,40 @@ BEGIN
           WHERE creating.table_name = ic.table_name AND creating.status = 'creating'
       )
     ORDER BY ic.table_name, ic.index_constraint_name;
+END;
+$BODY$;
+
+-- The statements, run one after another outside a transaction block, by which hived's index monitor builds the index
+-- _index_constraint_name of table _table_name from its saved command _command without blocking the table's writes:
+-- the command with CONCURRENTLY.
+-- PostgreSQL builds no index of a partitioned table concurrently, so for the partitioned hafd.account_operations the
+-- partitions' indexes are built concurrently (hive.account_operations_partition_index_commands), after dropping an
+-- invalid one a failed build left, those already built skipped, and then the command attaches them on the table.
+CREATE OR REPLACE FUNCTION hive.concurrent_index_build_commands( _table_name TEXT, _index_constraint_name TEXT, _command TEXT )
+    RETURNS SETOF TEXT
+    LANGUAGE plpgsql
+    STABLE
+AS
+$BODY$
+DECLARE
+    __partition REGCLASS;
+    __index TEXT;
+BEGIN
+    IF _table_name <> 'hafd.account_operations' OR NOT hive.is_account_operations_partitioned()
+       OR hive.account_operations_partition_index_commands( 'hafd.account_operations', _index_constraint_name, _command ) IS NULL THEN
+        RETURN NEXT regexp_replace( _command, '(CREATE\s+UNIQUE\s+INDEX|CREATE\s+INDEX)', '\1 CONCURRENTLY', 'i' );
+        RETURN;
+    END IF;
+
+    FOR __partition IN SELECT l FROM hive.account_operations_leaves() l LOOP
+        CONTINUE WHEN hive.is_account_operations_partition_index_built( __partition, _index_constraint_name );
+        __index := hive.account_operations_partition_index_name( __partition, _index_constraint_name );
+        IF to_regclass( format( 'hafd.%I', __index ) ) IS NOT NULL THEN
+            RETURN NEXT format( 'DROP INDEX CONCURRENTLY hafd.%I', __index );
+        END IF;
+        RETURN QUERY SELECT unnest( hive.account_operations_partition_index_commands( __partition, _index_constraint_name, _command, _concurrently => TRUE ) );
+    END LOOP;
+    RETURN NEXT _command;
 END;
 $BODY$;
 

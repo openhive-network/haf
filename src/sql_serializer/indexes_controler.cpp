@@ -138,8 +138,9 @@ void log_index_restore_notices(pqxx::connection& conn, const std::string& table_
   });
 }
 
-// Copies the reordered hafd.account_operations back by COPY ... FREEZE (copy_back_account_operations),
-// unless hive.account_operations_copyback is already set for the database or role, e.g. to 'insert'.
+// Copies the reordered hafd.account_operations back by COPY ... FREEZE (copy_back_account_operations), or, when it is
+// partitioned, sorts its ranges into their partitions by COPY ... FREEZE (copy_account_operations_ranges), unless
+// hive.account_operations_copyback is already set for the database or role, e.g. to 'insert'.
 void set_account_operations_copyback(pqxx::nontransaction& tx)
 {
   const pqxx::result preset = tx.exec("SELECT NULLIF( current_setting( 'hive.account_operations_copyback', TRUE ), '' ) AS method");
@@ -154,16 +155,19 @@ void set_account_operations_copyback(pqxx::nontransaction& tx)
 using pg_connection_ptr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using pg_result_ptr = std::unique_ptr<PGresult, decltype(&PQclear)>;
 
-pg_connection_ptr connect_for_copyback(const std::string& db_url)
+const std::string COPYBACK_SESSION = "copy-back";
+
+// session names the connection in the log lines of its NOTICEs and WARNINGs; it must outlive the connection.
+pg_connection_ptr connect_for_copyback(const std::string& db_url, const std::string& session = COPYBACK_SESSION)
 {
   pg_connection_ptr conn(PQconnectdb(db_url.c_str()), &PQfinish);
   if (PQstatus(conn.get()) != CONNECTION_OK)
-    throw std::runtime_error("Cannot connect for the copy-back of hafd.account_operations: " + std::string(PQerrorMessage(conn.get())));
+    throw std::runtime_error("Cannot connect for the copy of hafd.account_operations (" + session + "): " + std::string(PQerrorMessage(conn.get())));
   PQsetErrorVerbosity(conn.get(), PQERRORS_TERSE);
-  PQsetNoticeProcessor(conn.get(), [](void*, const char* message)
+  PQsetNoticeProcessor(conn.get(), [](void* session, const char* message)
   {
-    log_index_restore_notice("hafd.account_operations", "copy-back", message);
-  }, nullptr);
+    log_index_restore_notice("hafd.account_operations", *static_cast<const std::string*>(session), message);
+  }, const_cast<std::string*>(&session));
   return conn;
 }
 
@@ -171,7 +175,7 @@ pg_result_ptr exec_for_copyback(PGconn* conn, const std::string& sql, ExecStatus
 {
   pg_result_ptr result(PQexec(conn, sql.c_str()), &PQclear);
   if (PQresultStatus(result.get()) != expected)
-    throw std::runtime_error("The copy-back of hafd.account_operations failed in `" + sql + "': " + PQerrorMessage(conn));
+    throw std::runtime_error("The copy of hafd.account_operations failed in `" + sql + "': " + PQerrorMessage(conn));
   return result;
 }
 
@@ -280,6 +284,91 @@ void sort_and_copy_back_account_operations(pqxx::nontransaction& tx, const std::
     std::rethrow_exception(sort_error);
   }
   copy_back.get();
+}
+
+// Sorts one staged range of the reorder of the partitioned hafd.account_operations into the table it becomes a
+// partition from, in one transaction on target (hive.start/end_account_operations_range_copy), by COPY ... FREEZE fed
+// from source, which sorts the range, row by row as PostgreSQL sends them. Returns the number of rows copied, or
+// nothing once no range is left. A failure rolls the range back, leaving it to be copied again.
+std::optional<int64_t> copy_account_operations_range(PGconn* source, PGconn* target)
+{
+  exec_for_copyback(target, "BEGIN", PGRES_COMMAND_OK);
+  const pg_result_ptr range = exec_for_copyback(target,
+    "SELECT arg, source_query, target_table FROM hive.start_account_operations_range_copy()", PGRES_TUPLES_OK);
+  if (PQntuples(range.get()) == 0)
+  {
+    exec_for_copyback(target, "ROLLBACK", PGRES_COMMAND_OK);
+    return std::nullopt;
+  }
+  const std::string arg = PQgetvalue(range.get(), 0, 0);
+  const std::string target_table = PQgetvalue(range.get(), 0, 2);
+
+  exec_for_copyback(source, "COPY ( " + std::string(PQgetvalue(range.get(), 0, 1)) + " ) TO STDOUT (FORMAT binary)", PGRES_COPY_OUT);
+  exec_for_copyback(target, "COPY " + target_table + " FROM STDIN (FORMAT binary, FREEZE)", PGRES_COPY_IN);
+  const int64_t copied = stream_copy_rows(source, target,
+    "Sorting range " + arg + " of hafd.account_operations", "Writing range " + arg + " of hafd.account_operations into " + target_table);
+  exec_for_copyback(target, "SELECT hive.end_account_operations_range_copy( " + arg + ", " + std::to_string(copied) + " )", PGRES_TUPLES_OK);
+  const pg_result_ptr commit = exec_for_copyback(target, "COMMIT", PGRES_COMMAND_OK);
+  if (std::string_view(PQcmdStatus(commit.get())) != "COMMIT")
+    throw std::runtime_error("The copy of range " + arg + " of hafd.account_operations was rolled back: " + std::string(PQcmdStatus(commit.get())));
+  return copied;
+}
+
+// Sorts the staged ranges of the partitioned hafd.account_operations into the tables they become its partitions
+// from, which hive.proc_restore_indexes left to its caller, by streams pairs of connections at once, each copying one
+// range after another (copy_account_operations_range): each range has a table of its own, created in the
+// transaction that copies it, so each is written by COPY FREEZE, frozen and with the visibility map set, and none
+// waits for another. Once a stream fails, the others stop after their current range; throws the first failure.
+void copy_account_operations_ranges(const std::string& db_url, int streams)
+{
+  const auto start_time = fc::time_point::now();
+  std::atomic<bool> failed{ false };
+  std::atomic<int64_t> copied{ 0 };
+  std::atomic<int> ranges{ 0 };
+  std::vector<std::future<void>> workers;
+  for (int i = 0; i < streams; ++i)
+    workers.push_back(std::async(std::launch::async, [&db_url, &failed, &copied, &ranges, session = "range copy " + std::to_string(i + 1)]()
+    {
+      try
+      {
+        const pg_connection_ptr target = connect_for_copyback(db_url, session);
+        const pg_connection_ptr source = connect_for_copyback(db_url, session);
+        while (!failed)
+        {
+          const std::optional<int64_t> range_rows = copy_account_operations_range(source.get(), target.get());
+          if (!range_rows)
+            break;
+          copied += *range_rows;
+          ++ranges;
+        }
+      }
+      catch (const std::exception&)
+      {
+        failed = true;
+        throw;
+      }
+    }));
+
+  std::exception_ptr first_error;
+  for (auto& worker : workers)
+  {
+    try
+    {
+      worker.get();
+    }
+    catch (const std::exception& e)
+    {
+      if (first_error)
+        wlog("Another stream of the sort of hafd.account_operations' ranges failed too: ${e}", ("e", e.what()));
+      else
+        first_error = std::current_exception();
+    }
+  }
+  if (first_error)
+    std::rethrow_exception(first_error);
+
+  ilog("PROFILE: Sorted ${rows} rows of ${ranges} ranges of hafd.account_operations into its partitions-to-be by COPY FREEZE on ${streams} streams: ${t}s",
+    ("rows", copied.load())("ranges", ranges.load())(streams)("t", (fc::time_point::now() - start_time).to_seconds()));
 }
 
 // Lets the waiter on the promise go on once set(), or once destroyed unset, e.g. by a failure before.
@@ -464,16 +553,20 @@ void build_missing_indexes(const std::string& db_url, const std::string& table_n
           ilog("Not starting the creation of index ${index} now: it is deferred while contexts are finalizing.", ("index", index_constraint_name));
           continue;
         }
-        std::string original_command = index["command"].as<std::string>();
-        std::regex create_index_regex(R"((CREATE\s+UNIQUE\s+INDEX|CREATE\s+INDEX))", std::regex::icase);
-        std::string command = std::regex_replace(original_command, create_index_regex, "$& CONCURRENTLY");
+        // the command with CONCURRENTLY, or, of a partitioned table, its partitions' concurrent builds and the attach
+        const pqxx::result commands = tx.exec_params(
+          "SELECT hive.concurrent_index_build_commands( $1, $2, $3 ) AS command", table_name, index_constraint_name, index["command"].as<std::string>());
         std::string update_table =
           "UPDATE hafd.indexes_constraints SET status = 'creating' WHERE index_constraint_name ='" + index_constraint_name + "';";
         ilog("SQL: ${update_table}",(update_table));
         tx.exec(update_table);
-        ilog("Creating index: ${command}", (command));
         auto start_time = fc::time_point::now();
-        tx.exec(command);
+        for (const auto& row : commands)
+        {
+          const std::string command = row["command"].as<std::string>();
+          ilog("Creating index: ${command}", (command));
+          tx.exec(command);
+        }
         auto end_time = fc::time_point::now();
         fc::microseconds index_creation_duration = end_time - start_time;
         ilog("Finished creating index for table: ${table_name} in ${duration} seconds", (table_name)("duration", index_creation_duration.to_seconds()));
@@ -942,7 +1035,8 @@ indexes_controler::vacuum_account_operations() {
   // The reorder (hive.proc_reorder_account_operations or CLUSTER) rewrites hafd.account_operations
   // without a visibility map and the table is insert-only,
   // so autovacuum would not build one for weeks; until then every index-only scan fetches heap rows.
-  // Its COPY FREEZE copy-back (copy_back_account_operations) writes the rows frozen with the map set, so the vacuum skips them.
+  // Its COPY FREEZE copy-back (copy_back_account_operations), or of the ranges of the partitioned table
+  // (copy_account_operations_ranges), writes the rows frozen with the map set, so the vacuum skips them.
   // VACUUM cannot run inside a transaction, hence it is issued here instead of in hive.restore_indexes.
   // ANALYZE rides along: it replaces the one hive.recluster_account_operations_if_index_dropped ran after CLUSTER.
   const std::string vacuum_command = "VACUUM (FREEZE, ANALYZE) hafd.account_operations";
@@ -1051,11 +1145,19 @@ indexes_controler::start_restore_indexes( const std::string& table_name, std::st
       ilog( "Restoring the indexes of ${table_name} with ${helper_count} helper connections", (table_name)(helper_count) );
     helpers.start( db_url, table_name, helper_count );
     tx.exec( query );
-    if ( is_account_operations
-         && tx.exec( "SELECT hive.account_operations_copyback_state() IN ( 'sorting', 'pending' ) AS staged" )[0]["staged"].as<bool>( false ) )
+    const std::string copyback_state = is_account_operations
+      ? tx.exec( "SELECT COALESCE( hive.account_operations_copyback_state(), '' ) AS state" )[0]["state"].as<std::string>()
+      : std::string();
+    if ( copyback_state == "sorting" || copyback_state == "pending" )
     {
       // the helpers sort alongside, then wait: this session still holds the lock
       sort_and_copy_back_account_operations( tx, db_url );
+      tx.exec( query );
+    }
+    else if ( copyback_state == "copying" )
+    {
+      // the partitioned table's ranges, one stream for this session and each helper, which wait meanwhile
+      copy_account_operations_ranges( db_url, helper_count + 1 );
       tx.exec( query );
     }
     ilog(

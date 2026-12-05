@@ -437,7 +437,8 @@ When `hived` rebuilds `hive_account_operations_uq1` after a massive sync, it fir
 `hafd.account_operations` in `(account_id, account_op_seq_no)` order, so an account's history is read
 from few pages. `hive.proc_reorder_account_operations` does it in steps that commit on their own: it
 copies the heap a slice at a time into unlogged tables, one per range of accounts, sorts each range,
-and then, in one transaction, truncates `hafd.account_operations` and appends the sorted ranges to it.
+and then, in one transaction, truncates `hafd.account_operations` and appends the sorted ranges to it, or,
+when the table is partitioned (see below), attaches them as its partitions.
 The table keeps its OID, so its views, grants and row type are untouched. Only that last copy holds
 back vacuum for the whole database for its full length. It also holds an `ACCESS EXCLUSIVE` lock on
 the table, so reads of the table wait for it. Before the copy the table can be read as usual. The
@@ -529,6 +530,78 @@ The setting `hive.account_operations_reorder` selects the method: `rewrite` (the
 which builds the index first and runs `CLUSTER` on it. That is one statement which holds back vacuum
 for its whole length, about 2 hours on mainnet. Set it where `hived`'s connections see it, e.g.
 `ALTER DATABASE haf_block_log SET hive.account_operations_reorder = 'cluster';`.
+
+##### - Partitioning of `hafd.account_operations`
+
+In a database created since this version, `hafd.account_operations` is partitioned by ranges of
+`account_id`, so that the reorder above ends without a copy-back: in one transaction,
+`hive.attach_account_operations_ranges()` drops the table's partitions, empties its default partition and
+attaches the sorted ranges as its partitions instead (`account_operations_p<range>`), from each range's lower
+to its upper bound, with `MINVALUE` and `MAXVALUE` at the ends. Each attach is a catalog change: every range is
+written into a table that has a `CHECK` constraint of its bounds from the start
+(`hive.create_account_operations_range_table`), which implies the partition's bounds, and the table has no
+index or foreign key then. `ATTACH PARTITION` checks a foreign key by scanning the partition even when it is
+`NOT VALID`, so the attach refuses to run with one, and `hive.proc_restore_indexes` reorders a table that has
+one by `CLUSTER` of each partition instead. The table keeps its OID, so its views, grants and row type are
+untouched.
+
+The bounds are chosen at each reorder from a sample of the table, as account-id quantiles holding about the
+same number of rows each (`hive.prepare_account_operations_reorder`): about one range per 8 GB of heap, 65
+on mainnet. Every massive sync's reorder chooses them anew and rewrites every partition, so the ranges are
+rebalanced then. Between reorders, rows are inserted live into the partition of their account: those of the
+active accounts' ranges and those of new accounts, which go to the last partition, open to `MAXVALUE`, grow.
+The default partition holds the rows until the first reorder and stays empty after it. A partition that grows
+too large in between can be split by hand: detach it, sort its rows into new tables with `CHECK` constraints
+of their bounds, as above, and attach those, with the indexes built on them first.
+
+With `hive.account_operations_copyback = 'copy'`, the setting `hived` uses, `hive.proc_restore_indexes` returns
+once the heap is copied into the ranges (`hive.account_operations_copyback_state()` is then `copying`), and
+`hived` sorts the ranges itself, on as many pairs of connections at once as the restore has sessions (its own
+and the helpers'): each claims a range (`hive.start_account_operations_range_copy()`), which creates the
+range's table in the claiming transaction, fills it by `COPY ... FROM STDIN (FORMAT binary, FREEZE)` fed from
+`COPY ( SELECT ... ORDER BY account_id, account_op_seq_no ) TO STDOUT` on the other connection, and ends it
+with `hive.end_account_operations_range_copy(range, rows)`. Each range has a table of its own, created in the
+transaction that copies it, so each is written frozen with its visibility map set, and none waits for another.
+`hived` then calls `hive.proc_restore_indexes` again, which attaches the ranges (`hived`'s log shows
+`Attached N sorted ranges of hafd.account_operations as its partitions`) and builds the indexes. With `insert`,
+the ranges are sorted by `INSERT ... SELECT` in the restore's and the helpers' connections.
+
+The indexes are built per partition, on the restore's and the helpers' connections at once
+(`hive.restore_next_account_operations_partition_index()`): first each partition's index of
+`hive_account_operations_uq1`, while the restore holds `hive.account_operations_cluster_index_lock_key()`, then
+those of the other indexes, the largest partitions first. A partition's index is named after the table's
+(`hive.account_operations_partition_index_name`, e.g. `hive_account_operations_uq1_p12`); for a constraint the
+partition gets the constraint too, as `ADD CONSTRAINT` on a partitioned table attaches its partitions'
+constraints but would build a new index beside a bare one. Once every partition has its index, the table's own
+command only attaches them. `hive_account_operations_uq1` includes `account_id`, the partition key, so it is a
+valid unique constraint of the partitioned table, and each partition's index of it is the partition's
+clustering index. A restore stopped after the attach goes on with the partitions as they are
+(`hive.account_operations_copyback_state()` is `attached`) and keeps the indexes already built.
+
+A query with `account_id` among its conditions, as an account's history is read, is planned on that account's
+partition alone. One without, e.g. by `operation_id` or `transacting_account_id`, which no index of the table
+serves either, scans every partition; the pruning of old blocks and the removal of inconsistent data after a
+crash delete by `operation_id` that way. PostgreSQL builds no index of a partitioned table `CONCURRENTLY`, so
+`hived`'s index monitor builds an index an application registers on the table partition by partition, each
+`CONCURRENTLY`, and then attaches them with a plain `CREATE INDEX` on the table
+(`hive.concurrent_index_build_commands`).
+
+After the live sync appends to the partitions, their rows drift out of `(account_id, account_op_seq_no)` order as
+those of the plain table did. Re-cluster them partition by partition, several at once on connections of their
+own, e.g. `CLUSTER hafd.account_operations_p12;`, which uses the partition's clustering index and locks only that
+partition, so the others stay readable. `CLUSTER` on the table itself processes the partitions one after
+another.
+
+The partitions the reorder attached are no part of the extension, so `pg_dump` dumps them as tables attached to
+`hafd.account_operations`, with their indexes. On restore, the table and its indexes come with the extension, and
+attaching a partition already builds and attaches an index of each of the table's indexes on it, which the
+dumped partition indexes would conflict with: restore with the table of contents `scripts/haf_restore_list.sh` prints
+(`pg_restore -L`), which leaves them out, as `scripts/load_instance.sh` does. The partitions' indexes are then named
+by PostgreSQL, until the next massive sync rebuilds them.
+
+A database created before this version keeps its plain table, whose reorder copies the sorted ranges back as
+described above. The update leaves the table as it is: its schema verifies against a partitioned one, as the
+partitions are not compared. The partitioned layout comes with a database created anew, filled by a replay.
 
 #### Managing Table Vacuuming
 

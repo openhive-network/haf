@@ -21,7 +21,8 @@ from haf_local_tools.system.haf import (
     prepare_and_send_transactions,
 )
 
-VACUUMED_TABLES = ["account_operations", "blocks", "operations", "transactions"]
+# hafd.account_operations is partitioned: its partitions, here only the default one, carry the storage options
+VACUUMED_TABLES = ["account_operations_default", "blocks", "operations", "transactions"]
 LOCK_WAIT_TIMEOUT_SECONDS = 120
 # Above any block count hived estimates for the replay: the constraints stay, so the replay is flushed in a
 # single transaction, which the kill rolls back, leaving no block for the restarted replay to collide with.

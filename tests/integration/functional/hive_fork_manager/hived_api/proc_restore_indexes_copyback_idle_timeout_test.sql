@@ -3,6 +3,7 @@
 -- sort, as hived runs it under HAF's postgresql.conf: its transaction, started by hive.start_account_operations_copyback,
 -- stays idle while this session sorts the ranges slowly, and still commits. The session's own settings are back
 -- once the transaction ends.
+-- On the plain hafd.account_operations of a database created before the table was partitioned (test.make_account_operations_plain).
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -12,6 +13,7 @@ BEGIN
     CREATE EXTENSION IF NOT EXISTS dblink;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    PERFORM test.make_account_operations_plain();
 
     INSERT INTO hafd.account_operations( account_id, transacting_account_id, account_op_seq_no, operation_id, op_type_id )
     SELECT ( i * 7919 ) % 97, ( i * 7919 ) % 97, i, i, i % 50 FROM generate_series( 1, 20000 ) i;
