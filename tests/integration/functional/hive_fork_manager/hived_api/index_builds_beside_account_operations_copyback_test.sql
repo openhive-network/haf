@@ -3,7 +3,9 @@
 -- hive.index_builds_beside_account_operations_reorder allows, here one: its partial indexes wait for the
 -- copy-back too. With hive.index_builds_beside_account_operations_copyback set, it also builds as many
 -- partial indexes at once beside them (hive.claim_partial_index_build_slot), none with '0', and
--- hive.restore_next_index on such a slot builds only a partial index, never a full one.
+-- hive.restore_next_index on such a slot builds only a partial index, never a full one. hafd.operations, which
+-- builds three indexes at once beside the reorder's sort by default, builds only one beside the copy-back.
+-- On the plain hafd.account_operations of a database created before the table was partitioned (test.make_account_operations_plain).
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -14,6 +16,7 @@ BEGIN
     CREATE INDEX test_operations_partial_idx ON hafd.operations ( op_type_id ) WHERE op_type_id = 1;
     PERFORM hive.disable_fk_of_irreversible();
     PERFORM hive.disable_indexes_of_irreversible();
+    PERFORM test.make_account_operations_plain();
 
     CREATE TABLE public.slots(
           copyback_without_lock BOOLEAN
@@ -31,6 +34,8 @@ BEGIN
         , built_beside_full_build TEXT[]
         , next_index_with_partials_built BOOLEAN
         , partial_build_while_sorting BOOLEAN
+        , default_builds_while_sorting BOOLEAN[]
+        , default_build_beside_copyback BOOLEAN
         , copyback_after_copyback BOOLEAN
         , operations_missing BIGINT
     );
@@ -61,6 +66,8 @@ BEGIN
     PERFORM dblink_connect( 'builder1', __connection );
     PERFORM dblink_connect( 'builder2', __connection );
     PERFORM dblink_connect( 'builder3', __connection );
+    PERFORM dblink_connect( 'default1', __connection );
+    PERFORM dblink_connect( 'default2', __connection );
     PERFORM dblink_exec( 'builder1', 'SET hive.index_builds_beside_account_operations_reorder = ''1''' );
     PERFORM dblink_exec( 'builder2', 'SET hive.index_builds_beside_account_operations_reorder = ''1''' );
     PERFORM dblink_exec( 'builder3', 'SET hive.index_builds_beside_account_operations_reorder = ''1''' );
@@ -75,6 +82,14 @@ BEGIN
     PERFORM * FROM dblink( 'builder1', 'SELECT hive.claim_index_build_slot( ''hafd.operations'' )' ) AS t( r BOOLEAN );
     UPDATE public.slots SET
         partial_build_while_sorting = ( SELECT r FROM dblink( 'builder2', 'SELECT hive.claim_partial_index_build_slot( ''hafd.operations'' )' ) AS t( r BOOLEAN ) );
+    -- default1 and default2, on the default slots of hafd.operations, hold the two beside builder1's
+    PERFORM dblink_exec( 'default1', 'BEGIN' );
+    PERFORM dblink_exec( 'default2', 'BEGIN' );
+    UPDATE public.slots SET default_builds_while_sorting = ARRAY[
+          ( SELECT r FROM dblink( 'default1', 'SELECT hive.claim_index_build_slot( ''hafd.operations'' )' ) AS t( r BOOLEAN ) )
+        , ( SELECT r FROM dblink( 'default2', 'SELECT hive.claim_index_build_slot( ''hafd.operations'' )' ) AS t( r BOOLEAN ) ) ];
+    PERFORM dblink_exec( 'default1', 'COMMIT' );
+    PERFORM dblink_exec( 'default2', 'COMMIT' );
     COMMIT;
 
     WHILE hive.do_account_operations_reorder_step() LOOP
@@ -82,6 +97,8 @@ BEGIN
     END LOOP;
     COMMIT;
     UPDATE public.slots SET copyback_once_sorted = hive.is_account_operations_copyback_running();
+    UPDATE public.slots SET
+        default_build_beside_copyback = ( SELECT r FROM dblink( 'default1', 'SELECT hive.claim_index_build_slot( ''hafd.operations'' )' ) AS t( r BOOLEAN ) );
     COMMIT;
 
     UPDATE public.slots SET
@@ -134,6 +151,8 @@ BEGIN
     PERFORM dblink_disconnect( 'builder1' );
     PERFORM dblink_disconnect( 'builder2' );
     PERFORM dblink_disconnect( 'builder3' );
+    PERFORM dblink_disconnect( 'default1' );
+    PERFORM dblink_disconnect( 'default2' );
 END;
 $BODY$
 ;
@@ -161,7 +180,10 @@ BEGIN
     ASSERT NOT __slots.copyback_before_staging, 'The copy-back runs before the reorder is prepared';
     ASSERT NOT __slots.copyback_while_sorting, 'The copy-back counts as running alone while ranges are unsorted';
     ASSERT NOT __slots.partial_build_while_sorting, 'A partial build was let beside the reorder while ranges are unsorted';
+    ASSERT __slots.default_builds_while_sorting = ARRAY[ TRUE, TRUE ],
+        format( 'hafd.operations does not build three indexes at once beside the sort by default: %s', __slots.default_builds_while_sorting );
     ASSERT __slots.copyback_once_sorted, 'The copy-back does not run once every range is sorted';
+    ASSERT NOT __slots.default_build_beside_copyback, 'hafd.operations built a second index beside the copy-back by default';
     ASSERT NOT __slots.default_partial_build, 'A partial build of hafd.operations was let beside the copy-back by default';
     ASSERT NOT __slots.default_next_index, 'hive.restore_next_index built an index beside the copy-back, past the cap of one';
     ASSERT __slots.first_partial_build, 'The first of two partial builds of hafd.operations set beside the copy-back was held back';
