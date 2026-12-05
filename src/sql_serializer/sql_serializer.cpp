@@ -317,6 +317,7 @@ public:
     , uint32_t _psql_index_monitor_retry_budget
     , massive_index_policy _psql_massive_index_policy
     , index_build_deferral _index_build_deferral
+    , account_operations_recluster_settings _recluster_settings
     , contexts_compactor::settings _contexts_compaction_settings
     , massive_sync_vacuum::settings _massive_sync_vacuum
     , massive_sync_pacing::settings _massive_sync_pacing
@@ -348,6 +349,7 @@ public:
                          _psql_index_monitor_retry_budget,
                          _psql_massive_index_policy,
                          _index_build_deferral,
+                         _recluster_settings,
                          _massive_sync_vacuum,
                          _massive_sync_pacing),
       _vacuum_cleaner( db_url ),
@@ -1020,6 +1022,10 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-massive-index-policy", appbase::bpo::value<std::string>()->default_value( "drop-all" ), "indexes of the irreversible tables dropped during a massive sync (replay or P2P sync above psql-index-threshold): `drop-all` drops all of them; `keep-monotonic` keeps the ones whose key grows with the chain, so applications that opted in with hive.app_context_set_early_block_processing can process blocks while hived replays, and defers the others to the end of the sync")
                     ("psql-index-build-finalizing-distance", appbase::bpo::value<uint32_t>()->default_value( index_build_deferral{}.finalizing_head_distance ), "while live, hived starts no CREATE INDEX CONCURRENTLY of an index registered with hive.register_index_dependency while a context, attached or detached, is finalizing its sync: flagged with hive.app_set_finalizing, or in a massive-sync stage at most this many blocks behind the irreversible head")
                     ("psql-index-build-max-deferral", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( index_build_deferral{}.max_deferral.count() ) ), "seconds after its registration an index build stops waiting for finalizing contexts (see psql-index-build-finalizing-distance) and starts anyway")
+                    ("psql-account-operations-recluster-threads", appbase::bpo::value<uint32_t>()->default_value( account_operations_recluster_settings::default_max_concurrent() ), "while live, hived re-clusters the partitions of hafd.account_operations whose rows inserted since they were last ordered passed psql-account-operations-recluster-tail-percent and psql-account-operations-recluster-min-tail-rows, by CLUSTER of each on a connection of its own, at most this many at once (by default one for every 4 hardware threads). A CLUSTER waits at most 1 s for its lock, and then holds back the partition's reads and hived's writes into it until it ends. 0 disables it")
+                    ("psql-account-operations-recluster-tail-percent", appbase::bpo::value<uint32_t>()->default_value( account_operations_recluster_settings{}.min_tail_percent ), "a partition of hafd.account_operations is re-clustered once the rows inserted into it since it was last ordered are at least this percent of the rows it had then (see psql-account-operations-recluster-threads)")
+                    ("psql-account-operations-recluster-min-tail-rows", appbase::bpo::value<uint64_t>()->default_value( account_operations_recluster_settings{}.min_tail_rows ), "and at least this many rows (see psql-account-operations-recluster-threads)")
+                    ("psql-account-operations-recluster-max-lag", appbase::bpo::value<uint32_t>()->default_value( static_cast<uint32_t>( account_operations_recluster_settings{}.max_lag.count() ) ), "seconds HAF's irreversible head may be old for a re-cluster of a partition of hafd.account_operations to start (see psql-account-operations-recluster-threads), so that hived catches up first")
                     ("psql-recovery-wait", appbase::bpo::value<uint32_t>()->default_value( 3600 ), "seconds hived's database writers keep reconnecting, after losing their connections, while PostgreSQL refuses connections because it is starting up or in crash recovery; when it still refuses them after that, hived shuts down. 0 gives such failures no more retries than any other connection failure")
                     ("psql-index-monitor-retry-budget", appbase::bpo::value<uint32_t>()->default_value( indexation_state::DEFAULT_INDEX_MONITOR_RETRY_BUDGET ), "seconds the live-sync index monitor keeps reconnecting after losing its database connection before hived shuts down")
                     ("psql-operations-threads-number", appbase::bpo::value<uint32_t>()->default_value( 5 ), "number of threads which dump operations to database during reindexing")
@@ -1101,6 +1107,12 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
     , index_build_deferral{
           options["psql-index-build-finalizing-distance"].as<uint32_t>()
         , std::chrono::seconds( options["psql-index-build-max-deferral"].as<uint32_t>() )
+      }
+    , account_operations_recluster_settings{
+          options["psql-account-operations-recluster-threads"].as<uint32_t>()
+        , options["psql-account-operations-recluster-tail-percent"].as<uint32_t>()
+        , options["psql-account-operations-recluster-min-tail-rows"].as<uint64_t>()
+        , std::chrono::seconds( options["psql-account-operations-recluster-max-lag"].as<uint32_t>() )
       }
     , contexts_compactor::settings{
           options["psql-contexts-compaction-threshold"].as<uint32_t>()

@@ -650,6 +650,20 @@ BEGIN
         ALTER EXTENSION hive_fork_manager ADD TABLE hafd.operation_stage_attaches;
     END IF;
 
+    -- Created here, outside the extension script, so it is added to the extension explicitly (irreversible_blocks.sql
+    -- on fresh installs); account_operations_partitions.sql registers it with pg_extension_config_dump. Partitions it
+    -- has no row of are counted as ordered from hived's first check.
+    IF to_regclass('hafd.account_operations_clustered_partitions') IS NULL THEN
+        CREATE TABLE hafd.account_operations_clustered_partitions (
+            partition_name TEXT NOT NULL,
+            inserted_at_order BIGINT NOT NULL,
+            ordered_rows BIGINT NOT NULL,
+            ordered_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now(),
+            CONSTRAINT pk_hive_account_operations_clustered_partitions PRIMARY KEY ( partition_name )
+        );
+        ALTER EXTENSION hive_fork_manager ADD TABLE hafd.account_operations_clustered_partitions;
+    END IF;
+
     -- The table of the removed switch between the 'initplan' and 'c' shapes of the context views. The context
     -- views of either shape are regenerated in the 'c' shape, the only one, by update_extension. Should the update
     -- not get that far, the deployed version generates the views it creates in the 'c' shape too.

@@ -649,6 +649,9 @@ BEGIN
       ORDER BY pi.indrelid::REGCLASS::TEXT
     LOOP
       EXECUTE format( 'CLUSTER %s USING %I', __partition, __index );
+      PERFORM hive.record_account_operations_partition_order(
+          __partition, hive.account_operations_partition_inserts( __partition )
+        , ( SELECT GREATEST( reltuples, 0 )::BIGINT FROM pg_class WHERE oid = __partition ) );
     END LOOP;
   ELSE
     CLUSTER hafd.account_operations using hive_account_operations_uq1;
@@ -1464,7 +1467,7 @@ BEGIN
   EXECUTE format( 'TRUNCATE %s', __default );
 
   FOR __range IN
-    SELECT arg, lower_bound, upper_bound FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) ORDER BY arg
+    SELECT arg, lower_bound, upper_bound, COALESCE( rows, 0 ) AS rows FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'sort', 'copy' ) ORDER BY arg
   LOOP
     __sorted := 'account_operations_reorder_sorted_' || __range.arg;
     EXECUTE format( 'ALTER TABLE hafd.account_operations ATTACH PARTITION hafd.%I FOR VALUES FROM ( %s ) TO ( %s )'
@@ -1475,7 +1478,10 @@ BEGIN
     IF __options IS NOT NULL THEN
       EXECUTE format( 'ALTER TABLE hafd.%I SET ( %s )', 'account_operations_p' || __range.arg, array_to_string( __options, ', ' ) );
     END IF;
+    -- the range's table was created and filled by its sort, so its count of inserted rows is its rows
+    PERFORM hive.record_account_operations_partition_order( format( 'hafd.%I', 'account_operations_p' || __range.arg )::REGCLASS, __range.rows, __range.rows );
   END LOOP;
+  PERFORM hive.track_account_operations_partitions();
 
   DROP TABLE hafd.account_operations_reorder_staging;
   INSERT INTO hafd.account_operations_reorder_steps( kind, arg, pages, rows, done )

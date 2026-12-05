@@ -61,6 +61,7 @@ ADD_PSQL_EXTENSION(
             state_providers/accounts.sql
             state_providers/metadata.sql
             hived_api_impl.sql
+            account_operations_partitions.sql
             app_api_impl.sql
             hived_api.sql
             app_api.sql
