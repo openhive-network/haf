@@ -144,6 +144,9 @@ BEGIN
 END;
 $BODY$;
 
+-- Builds nothing when a valid index of the rowid index's name exists, so an application may build it
+-- ahead (hive.app_create_rowid_index). An invalid one, left by a failed or cancelled concurrent build,
+-- is dropped and rebuilt.
 DROP FUNCTION IF EXISTS hive.create_rowid_index;
 CREATE FUNCTION hive.create_rowid_index( _table_schema TEXT,  _table_name TEXT )
     RETURNS void
@@ -151,10 +154,26 @@ CREATE FUNCTION hive.create_rowid_index( _table_schema TEXT,  _table_name TEXT )
     VOLATILE
 AS
 $BODY$
+DECLARE
+    __index_name TEXT := hive.get_rowid_index_name( _table_schema, _table_name );
+    __is_valid BOOLEAN;
 BEGIN
+    -- to_regclass truncates a long name to NAMEDATALEN as CREATE INDEX does
+    SELECT i.indisvalid INTO __is_valid
+    FROM pg_index i
+    WHERE i.indexrelid = to_regclass( format( '%I.%I', lower(_table_schema), __index_name ) );
+
+    IF __is_valid THEN
+        RETURN;
+    END IF;
+
+    IF NOT __is_valid THEN
+        EXECUTE format( 'DROP INDEX %I.%I', lower(_table_schema), __index_name );
+    END IF;
+
     EXECUTE format(
           'CREATE INDEX %I ON %I.%I(hive_rowid)'
-        , hive.get_rowid_index_name( _table_schema, _table_name )
+        , __index_name
         , lower(_table_schema), lower(_table_name)
     );
 END;
@@ -431,7 +450,8 @@ BEGIN
         , _table_name
     );
 
-    IF __attached_context THEN
+    -- as hive.attach_table: a non-forking context records no reversible changes
+    IF __attached_context AND __is_forking THEN
       PERFORM hive.create_triggers(  _table_schema, _table_name, __context_id );
     END IF;
 
