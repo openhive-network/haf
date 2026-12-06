@@ -65,11 +65,13 @@ _NodeArgumentsWithPacing = type(
             "psql_massive_sync_pacing_dense_ops_per_block": str | None,
             "psql_massive_sync_pacing_release_distance": str | None,
             "psql_massive_sync_pacing_stall_time": str | None,
+            "psql_massive_sync_pacing_mode": str | None,
         },
         "psql_massive_sync_pacing": None,
         "psql_massive_sync_pacing_dense_ops_per_block": None,
         "psql_massive_sync_pacing_release_distance": None,
         "psql_massive_sync_pacing_stall_time": None,
+        "psql_massive_sync_pacing_mode": None,
     },
 )
 
@@ -104,6 +106,12 @@ def hived_skips_stalled_contexts() -> bool:
     return "--psql-massive-sync-pacing-stall-time" in hived_help()
 
 
+def head_mode() -> str | None:
+    """The pacing mode these tests' bounds assume, which measures the lead against the head, not the default spread
+    mode; none for a hived that has no other mode (no psql-massive-sync-pacing-mode)."""
+    return "head" if "--psql-massive-sync-pacing-mode" in hived_help() else None
+
+
 def pause_durations(log: str) -> list[float]:
     """The seconds of each pause, from its PROFILE line."""
     return [
@@ -130,6 +138,7 @@ def block_lead_arguments(
         psql_massive_sync_pacing_dense_ops_per_block="0",
         psql_massive_sync_pacing_release_distance=release_distance
         or pacing_to_the_end(),
+        psql_massive_sync_pacing_mode=head_mode(),
     )
 
 
@@ -388,6 +397,7 @@ def test_massive_sync_does_not_hold_a_context_in_a_sparse_chain(
                     SPARSE_CHAIN_DENSE_OPS_PER_BLOCK
                 ),
                 psql_massive_sync_pacing_release_distance=pacing_to_the_end(),
+                psql_massive_sync_pacing_mode=head_mode(),
             ),
         )
     finally:
@@ -577,6 +587,7 @@ def test_massive_sync_does_not_wait_for_a_stopped_application(
             psql_massive_sync_pacing_dense_ops_per_block="0",
             psql_massive_sync_pacing_release_distance="0",
             psql_massive_sync_pacing_stall_time=str(STALL_TIME_SECONDS),
+            psql_massive_sync_pacing_mode=head_mode(),
         ),
     )
     wait_for_committed_head(engine, stop_block)

@@ -42,7 +42,7 @@ public:
   struct settings
   {
     // psql-massive-sync-pacing-mode
-    pacing_mode mode = pacing_mode::head;
+    pacing_mode mode = pacing_mode::spread;
     // psql-massive-sync-pacing-slack-window: how far back a context's lag is compared in slack mode
     std::chrono::seconds slack_window{ 10 * 60 };
     // psql-massive-sync-pacing-slack-factor: the maximum lead of a context that keeps up, in slack mode, in times its
