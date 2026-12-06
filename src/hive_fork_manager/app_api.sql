@@ -485,6 +485,45 @@ END;
 $BODY$
 ;
 
+--- Builds the hive_rowid index of a table registered in the context, which hive.app_context_set_forking
+--- otherwise builds inside the caller's transaction; idempotent (see hive.create_rowid_index).
+--- Only a role that may act as the context's owner can call it.
+CREATE OR REPLACE FUNCTION hive.app_create_rowid_index( _context hafd.context_name, _table_schema TEXT, _table_name TEXT )
+    RETURNS void
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+DECLARE
+    __owner NAME;
+BEGIN
+    IF hive.is_lite_schema() THEN
+        RAISE EXCEPTION 'Registered tables have no hive_rowid column in the lite schema';
+    END IF;
+
+    SELECT hc.owner INTO __owner FROM hafd.contexts hc WHERE hc.name = _context;
+    IF __owner IS NULL THEN
+        RAISE EXCEPTION 'Context % does not exist', _context;
+    END IF;
+    IF NOT hive.can_impersonate( current_user, __owner ) THEN
+        RAISE EXCEPTION 'User % is not an owner of context % and cannot build its rowid indexes', current_user, _context;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM hafd.registered_tables hrt
+        JOIN hafd.contexts hc ON hc.id = hrt.context_id
+        WHERE hc.name = _context
+          AND hrt.origin_table_schema = lower( _table_schema )
+          AND hrt.origin_table_name = lower( _table_name )
+    ) THEN
+        RAISE EXCEPTION 'Table %.% is not registered in context %', _table_schema, _table_name, _context;
+    END IF;
+
+    PERFORM hive.create_rowid_index( _table_schema, _table_name );
+END
+$BODY$;
+
 CREATE OR REPLACE FUNCTION hive.app_register_table( _table_schema TEXT,  _table_name TEXT,  _context TEXT )
     RETURNS void
     LANGUAGE 'plpgsql'
