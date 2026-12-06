@@ -1320,6 +1320,20 @@ Sets given context as forking - means process also reversible data and rewind th
 #### hive.app_context_set_forking( _array_of_contexts )
 Equivalent of 'hive.app_context_set_forking' for a group of contexts.
 
+`hive.app_context_set_forking` builds the `hive_rowid` index of every table registered in the contexts, in the caller's
+transaction, unless a valid index of that name already exists; on a big table that keeps the transaction, and with it the
+xmin horizon of the whole database, open for as long as the build lasts. Build them ahead with `hive.app_create_rowid_index`.
+
+#### hive.app_create_rowid_index( _context, _table_schema, _table_name )
+Builds the `hive_rowid` index of a table registered in the context, the index `hive.app_context_set_forking` would otherwise
+build, so an application can build it ahead of its switch to forking. Nothing is built when a valid index of its name
+(`hive.get_rowid_index_name`) exists; an invalid one, left by a failed or cancelled build, is dropped and rebuilt.
+The index is built in the caller's transaction (not `CONCURRENTLY`), so call it in a short transaction of its own, once per
+table before `hive.app_context_set_forking`, or after each committed massive iteration. An index the application builds itself
+with `CREATE INDEX CONCURRENTLY` under that name, on `hive_rowid`, is kept as well.
+A table not registered in the context raises, and only a role that may act as the context's owner can call it.
+`hive.app_context_set_non_forking` drops the indexes again. Not available in the lite schema.
+
 #### hive.app_set_massive_sync_pacing( _context, _max_lead_blocks )
 Asks `hived` not to leave the context behind during a massive sync (replay or P2P sync), stored in `hafd.contexts.massive_sync_max_lead`.
 While the context is attached, not in its `live` stage, and trails the head committed by `hive.end_massive_sync` by more than
