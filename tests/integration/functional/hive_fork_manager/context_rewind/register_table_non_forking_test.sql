@@ -39,21 +39,21 @@ BEGIN
     ASSERT NOT EXISTS ( SELECT FROM hafd.registered_tables WHERE origin_table_schema='a' AND origin_table_name='table_child' ), 'Table shall not be registerd';
     ASSERT NOT EXISTS ( SELECT FROM hafd.registered_tables WHERE origin_table_schema='a' AND origin_table_name='table_base' ), 'Table shall not be registerd';
 
-    ---- triggers
+    ---- triggers: their functions are ready for a switch to forking, but a non-forking context records no changes
     ASSERT EXISTS ( SELECT FROM hafd.triggers WHERE trigger_name='hafd.insert_trigger_a_table1' AND function_name='hafd.on_insert_a_table1' );
-    ASSERT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.insert_trigger_a_table1');
+    ASSERT NOT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.insert_trigger_a_table1');
     ASSERT EXISTS ( SELECT * FROM pg_proc WHERE proname = 'on_insert_a_table1');
 
     ASSERT EXISTS ( SELECT FROM hafd.triggers WHERE trigger_name='hafd.delete_trigger_a_table1' AND function_name='hafd.on_delete_a_table1'  );
-    ASSERT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.delete_trigger_a_table1' );
+    ASSERT NOT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.delete_trigger_a_table1' );
     ASSERT EXISTS ( SELECT * FROM pg_proc WHERE proname = 'on_delete_a_table1');
 --
     ASSERT EXISTS ( SELECT FROM hafd.triggers WHERE trigger_name='hafd.update_trigger_a_table1' AND function_name='hafd.on_update_a_table1' );
-    ASSERT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.update_trigger_a_table1' );
+    ASSERT NOT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.update_trigger_a_table1' );
     ASSERT EXISTS ( SELECT * FROM pg_proc WHERE proname = 'on_update_a_table1');
 --
     ASSERT EXISTS ( SELECT FROM hafd.triggers WHERE trigger_name='hafd.truncate_trigger_a_table1' AND function_name='hafd.on_truncate_a_table1' );
-    ASSERT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.truncate_trigger_a_table1' );
+    ASSERT NOT EXISTS ( SELECT FROM pg_trigger WHERE tgname='hafd.truncate_trigger_a_table1' );
     ASSERT EXISTS ( SELECT * FROM pg_proc WHERE proname = 'on_truncate_a_table1');
 
     ASSERT NOT EXISTS (SELECT 0 FROM pg_class where relname = 'idx_a_table1_row_id' ), 'Index exists for table a.table1 rowid';
