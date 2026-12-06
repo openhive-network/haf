@@ -1392,11 +1392,12 @@ Returns a temporary view, `pg_temp.staged_operations_<_context>`, over the opera
 `hived` staged for the contexts in their massive sync (see `psql-operation-stage` in src/sql_serializer/README.md), or `NULL`: the application then
 stages the range itself from `hafd.operations`, as it would without the stage. It returns `NULL` whenever a 10,000-block chunk
 covering the range is missing, not loaded yet (a load is visible only once it commits), past the committed head, being dropped, or
-not vouched for by `hafd.operation_stage_chunks` (truncated, or emptied by a crash); it never waits for `hived`.
+not vouched for by `hafd.operation_stage_chunks` (truncated, or emptied by a crash); it waits for `hived` only while a release of
+chunks the previous call's view reads holds that view.
 The view has the columns `id`, `block_num`, `trx_in_block`, `op_pos`, `op_type_id`, `custom_json_type_id`, `body_value` and the
 block's `created_at`, with the operations of every type (`hive.operation_stage_op_types()` lists them). Their rows are frozen, so reading them sets no hint bits.
 Use the view in the calling transaction only: the call locks the chunks against their drop until it ends, and a chunk dropped
-after that drops the view. The call makes the context a consumer of the stage (`hafd.contexts.operation_stage_consumer`): until the
+after that drops the view. Each call first drops the previous call's view, with the objects that depend on it. The call makes the context a consumer of the stage (`hafd.contexts.operation_stage_consumer`): until the
 context is in its `live` stage, attached or detached, `hived` keeps each chunk until the context has passed it, unless the chunks
 it still needs exceed `psql-operation-stage-cap-mb`, and, while it dumps a massive sync, `hive.app_next_iteration` and
 `hive.app_next_block` give the context blocks only up to the last staged chunk boundary below HAF's head

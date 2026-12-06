@@ -367,11 +367,12 @@ $BODY$;
 
 -- Returns a temporary view, pg_temp.staged_operations_<_context>, over the staged operations of blocks
 -- _first_block.._last_block, or NULL when a chunk covering them is missing or cannot be vouched for: the caller then
--- stages the range itself, as without the stage. It never waits for the stager.
+-- stages the range itself, as without the stage. It waits for the stager only while a release of chunks the previous
+-- call's view reads holds that view.
 -- The view has the columns id, block_num, trx_in_block, op_pos, op_type_id, custom_json_type_id, body_value and
 -- created_at (the block's), and the operations of every type (hive.operation_stage_op_types()). Use it in the
 -- calling transaction only: the chunks are locked against their drop until it ends, and a chunk dropped after that
--- drops the view. The call makes _context a consumer of the stage until it is live; only a role that may act as the
+-- drops the view. Each call drops the view of the previous call, and the objects that depend on it, first. The call makes _context a consumer of the stage until it is live; only a role that may act as the
 -- context's owner can make it. Until the context is live, each call also records whether the stage covered the range
 -- (hafd.operation_stage_attaches), which hived logs as the stage's coverage.
 CREATE OR REPLACE FUNCTION hive.app_attach_staged_operations( _context hafd.context_name, _first_block INTEGER, _last_block INTEGER )
@@ -404,6 +405,15 @@ BEGIN
     END IF;
     IF NOT __is_consumer THEN
         UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = _context;
+    END IF;
+
+    -- The previous view is dropped, not replaced: a release dropping a chunk it reads drops it concurrently, and
+    -- CREATE OR REPLACE VIEW, which checks the view's owner between looking it up and locking it, fails ('cache lookup
+    -- failed for relation') when the release commits in between, while DROP ... IF EXISTS takes the view as dropped.
+    -- It is dropped before any chunk is locked, so that a release that holds the view never waits for this
+    -- transaction's locks while this transaction waits for it.
+    IF to_regclass( format( 'pg_temp.%I', __view ) ) IS NOT NULL THEN
+        EXECUTE format( 'DROP VIEW IF EXISTS pg_temp.%I CASCADE', __view );
     END IF;
 
     <<chunks>>
@@ -441,7 +451,7 @@ BEGIN
     END LOOP;
 
     IF __parts IS NOT NULL THEN
-        EXECUTE format( 'CREATE OR REPLACE TEMPORARY VIEW %I AS %s', __view, array_to_string( __parts, ' UNION ALL ' ) );
+        EXECUTE format( 'CREATE TEMPORARY VIEW %I AS %s', __view, array_to_string( __parts, ' UNION ALL ' ) );
         __result := format( 'pg_temp.%I', __view )::REGCLASS;
     END IF;
     IF NOT __is_live THEN
