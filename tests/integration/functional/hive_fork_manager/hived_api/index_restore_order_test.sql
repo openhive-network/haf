@@ -4,7 +4,10 @@
 -- comment_search_permlink* indexes, of different predicates, are a group (hive.index_restore_group) of the most
 -- work among those reading the operation body, so the sessions restoring the table claim them next and one after
 -- another, also with hafbe's block search indexes registered, which read the operation body as well; the indexes
--- of every row in block order come after those. hive.proc_restore_indexes builds them all.
+-- of every row in block order come after those. The partial indexes that do not read the operation body, as
+-- hive.register_op_type_partial_index and hive.register_custom_json_type_index register them, are one group
+-- ('partial'), claimed last and together, the one of the most operation types first.
+-- hive.proc_restore_indexes builds them all.
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -45,6 +48,7 @@ BEGIN
     CREATE TABLE public.restore_order AS
     SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name ) AS names
          , NULL::TEXT[] AS names_with_blocksearch
+         , NULL::TEXT[] AS names_with_partial
     FROM hafd.indexes_constraints
     WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint AND NOT is_foreign_key;
 
@@ -76,6 +80,16 @@ BEGIN
         SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name )
         FROM hafd.indexes_constraints
         WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint AND NOT is_foreign_key );
+
+    PERFORM hive.register_index_dependency( 'hafbe_app', hive.op_type_partial_index_command( ARRAY[ 0 ]::SMALLINT[] ) );
+    PERFORM hive.register_index_dependency( 'hafbe_app', hive.op_type_partial_index_command( ARRAY[ 17, 61, 72 ]::SMALLINT[] ) );
+    PERFORM hive.register_index_dependency( 'hafbe_app',
+      'CREATE INDEX IF NOT EXISTS hive_operations_custom_json_block_num_2_5_idx ON hafd.operations (hafd.operation_id_to_block_num(id)) WHERE custom_json_type_id IN (2,5)' );
+
+    UPDATE public.restore_order SET names_with_partial = (
+        SELECT array_agg( index_constraint_name ORDER BY hive.index_restore_order( table_name, command ), index_constraint_name )
+        FROM hafd.indexes_constraints
+        WHERE table_name = 'hafd.operations' AND is_index AND NOT is_constraint AND NOT is_foreign_key );
 END;
 $BODY$
 ;
@@ -99,6 +113,10 @@ DECLARE
     __trio TEXT[] := ARRAY[ 'hive_operations_comment_search_permlink_author'
                           , 'hive_operations_comment_search_permlink_parent_author'
                           , 'hive_operations_comment_search_permlink' ];
+    __partial TEXT[] := ARRAY[ 'hive_operations_op_types_0_idx'
+                             , 'hive_operations_op_types_17_61_72_idx'
+                             , 'hive_operations_custom_json_block_num_2_5_idx' ];
+    __partial_count INTEGER;
 BEGIN
     SELECT * INTO __order FROM public.restore_order;
     ASSERT ( SELECT bool_and( command = lower( command ) ) FROM hafd.indexes_constraints
@@ -115,6 +133,25 @@ BEGIN
         format( 'The comment_search_permlink indexes are not claimed together beside the block search indexes: %s', __order.names_with_blocksearch );
     ASSERT __order.names_with_blocksearch[ 5 ] = 'hive_operations_delete_comment_author_permlink',
         format( 'The block search index of two operation types is not claimed before those of one: %s', __order.names_with_blocksearch );
+    __partial_count := cardinality( __order.names_with_partial ) - cardinality( __order.names_with_blocksearch );
+    ASSERT __partial_count = 3,
+        format( 'The partial indexes were not registered: %s', __order.names_with_partial );
+    ASSERT __order.names_with_partial[ 1:cardinality( __order.names_with_blocksearch ) ] = __order.names_with_blocksearch,
+        format( 'The partial indexes are not claimed after every other index: %s', __order.names_with_partial );
+    ASSERT __order.names_with_partial[ cardinality( __order.names_with_blocksearch ) + 1 ] = 'hive_operations_op_types_17_61_72_idx',
+        format( 'The partial index of the most operation types is not claimed first of its group: %s', __order.names_with_partial );
+    ASSERT __order.names_with_partial[ cardinality( __order.names_with_blocksearch ) + 1 : ] @> __partial,
+        format( 'The partial indexes are not claimed together: %s', __order.names_with_partial );
+    ASSERT ( SELECT array_agg( DISTINCT hive.index_restore_group( table_name, command ) ) FROM hafd.indexes_constraints
+             WHERE index_constraint_name = ANY( __partial ) ) = ARRAY[ 'partial' ],
+        'The partial indexes of different names are not one group';
+    ASSERT ( SELECT bool_and( hive.index_restore_group_cost( table_name, 2, 'partial' ) = 5 ) FROM hafd.indexes_constraints
+             WHERE index_constraint_name = ANY( __partial ) ),
+        'The cost of the partial group is not the sum of its indexes';
+    ASSERT hive.index_restore_group( 'hafd.operations', ( SELECT command FROM hafd.indexes_constraints WHERE index_constraint_name = 'hive_operations_delete_comment_author_permlink' ) )
+           = 'hive_operations_delete_comment_author_permlink',
+        'A partial index that reads the operation body is put in the partial group';
+
     ASSERT hive.index_restore_rank( 'hafd.operations', ( SELECT command FROM hafd.indexes_constraints WHERE index_constraint_name = 'hive_operations_block_num_id_idx' ) ) = 2,
         'An index of every row in block order is not ranked after those reading the operation body';
     ASSERT hive.index_restore_rank( 'hafd.operations', 'create index a on hafd.operations (id) where op_type_id = 1' ) = 3,
@@ -136,8 +173,8 @@ BEGIN
     ASSERT NOT EXISTS( SELECT 1 FROM hafd.indexes_constraints WHERE table_name = 'hafd.operations' AND is_foreign_key = FALSE AND status != 'created' ),
         'Not every index of hafd.operations was restored';
     ASSERT ( SELECT count(*) FROM pg_index i
-             WHERE i.indexrelid = ANY( ARRAY( SELECT ( 'hafd.' || n )::regclass FROM unnest( __order.names_with_blocksearch ) n ) ) AND i.indisvalid )
-         = cardinality( __order.names_with_blocksearch ),
+             WHERE i.indexrelid = ANY( ARRAY( SELECT ( 'hafd.' || n )::regclass FROM unnest( __order.names_with_partial ) n ) ) AND i.indisvalid )
+         = cardinality( __order.names_with_partial ),
         'An index of hafd.operations is missing or invalid';
 END;
 $BODY$

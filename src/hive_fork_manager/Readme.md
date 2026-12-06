@@ -487,7 +487,13 @@ body, then those of every row in block order, then the partial ones. Within each
 (`hive.index_restore_group`, e.g. `hive_operations_comment_search_permlink` with its `..._author` and
 `..._parent_author`) is built one index after another, so that the sessions build them at once and share their
 scans of the table (`synchronize_seqscans`): the group of the most estimated work first, and in it the index of
-the most. The estimate (`hive.index_restore_cost`) is the operation types the predicate lists times the
+the most. Every partial index that does not read the operation body, such as those of
+`hive.register_op_type_partial_index` and `hive.register_custom_json_type_index`, is in one group, `partial`,
+whatever its name: such a build sorts few rows and is bound by its scan of the table, which the group's builds
+share. On a full-size `hafd.operations` (steem-19, 2026-12-06), three of them took 470 s at once against
+1,334 s one after another (2.84x). The indexes that read the operation body gained nothing from it (the three
+`comment_search_permlink*` indexes took 76-85 min each at once, as one after another), so their groups stay by
+name. The estimate (`hive.index_restore_cost`) is the operation types the predicate lists times the
 references to the operation body, read from the command as stored, in any case. The restore logs the order it
 chose with each index's class, group and costs (`Index build order of ...`), and every session,
 the restore's and each helper's, logs the start and the end of each build it runs, tagged with the session
@@ -502,6 +508,11 @@ shorter than the interval is not sampled. The setting
 sets the number for every table, and `'0'` turns helpers off. Each index build can also use PostgreSQL's
 parallel maintenance workers (`max_parallel_maintenance_workers`), set for the database or role in the
 same way.
+
+The builds of `hafd.operations` are bound by reads of its heap. With PostgreSQL 18's asynchronous I/O
+(`io_method = worker`, the default) those reads go through `io_workers` processes, 3 by default; for the replay
+set `io_workers = 12` in `postgresql.conf` (it is reloaded without a restart), which made a single scan of the
+table 13% faster. Set it back afterwards if the host's live load needs the processes elsewhere.
 
 The reorder of `hafd.account_operations` and the build of `hive_account_operations_uq1` after it are the
 longest chain of the restore, and index builds of other tables beside it slow it down. While it runs

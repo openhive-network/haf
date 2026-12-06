@@ -2129,21 +2129,25 @@ $function$
 LANGUAGE sql IMMUTABLE
 ;
 
--- The group of the table's plain index that hive.index_restore_order claims together: the indexes of its
--- class (hive.index_restore_class) named after the shortest of them, i.e. the index, the one its name
--- extends with '_...' and every other that extends that one, like an application's
--- hive_operations_comment_search_permlink, ..._author and ..._parent_author. The group is named by that
+-- The group of the table's plain index that hive.index_restore_order claims together. Every partial index that
+-- does not read the operation body (hive.index_restore_class 2) is in the group 'partial': each sorts only the
+-- few rows its predicate selects, so its build is bound by its scan of the table, which the group's builds
+-- share (synchronize_seqscans). Three such indexes of hafd.operations took 470 s at once against 1,334 s one
+-- after another. Of the other classes, the indexes named after the shortest of them, i.e. the index, the one
+-- its name extends with '_...' and every other that extends that one, like an application's
+-- hive_operations_comment_search_permlink, ..._author and ..._parent_author. That group is named by that
 -- shortest name, the index's own when no other names it.
 CREATE OR REPLACE FUNCTION hive.index_restore_group( in _table_name TEXT, in _command TEXT )
 RETURNS TEXT
 AS
 $function$
-  SELECT COALESCE( ( SELECT ic.index_constraint_name FROM hafd.indexes_constraints ic
+  SELECT CASE WHEN hive.index_restore_class( _command ) = 2 THEN 'partial' ELSE
+         COALESCE( ( SELECT ic.index_constraint_name FROM hafd.indexes_constraints ic
                      WHERE ic.table_name = _table_name AND ic.is_index AND NOT ic.is_constraint AND NOT ic.is_foreign_key
                        AND hive.index_restore_class( ic.command ) = hive.index_restore_class( _command )
                        AND ( self.name = ic.index_constraint_name OR starts_with( self.name, ic.index_constraint_name || '_' ) )
                      ORDER BY length( ic.index_constraint_name )
-                     LIMIT 1 ), self.name )
+                     LIMIT 1 ), self.name ) END
   FROM ( SELECT ( SELECT index_constraint_name FROM hafd.indexes_constraints
                   WHERE table_name = _table_name AND command = _command LIMIT 1 ) AS name ) self;
 $function$
@@ -2158,7 +2162,7 @@ $function$
   SELECT sum( hive.index_restore_cost( ic.command ) )::INTEGER FROM hafd.indexes_constraints ic
   WHERE ic.table_name = _table_name AND ic.is_index AND NOT ic.is_constraint AND NOT ic.is_foreign_key
     AND hive.index_restore_class( ic.command ) = _class
-    AND ( ic.index_constraint_name = _group OR starts_with( ic.index_constraint_name, _group || '_' ) );
+    AND ( _class = 2 OR ic.index_constraint_name = _group OR starts_with( ic.index_constraint_name, _group || '_' ) );
 $function$
 LANGUAGE sql STABLE
 ;
@@ -2192,8 +2196,8 @@ LANGUAGE sql STABLE
 -- and the short ones fill in at the end. The build time is not known before the build, so by rank
 -- (hive.index_restore_rank): an index of every row in random key order, which sorts and writes every row, first;
 -- then an index whose key or predicate reads the operation body, which each row it selects has to be decoded for;
--- then an index of every row in insert order; then a partial index, which sorts only the rows its predicate selects.
--- Within each, the groups of indexes (hive.index_restore_group) one after another,
+-- then an index of every row in insert order; then a partial index, which sorts only the rows its predicate selects,
+-- all of them one group. Within each, the groups of indexes (hive.index_restore_group) one after another,
 -- so that the sessions start a group's builds at once and share their scans of the table
 -- (synchronize_seqscans) and of the rows they decode, the group of the most work first
 -- (hive.index_restore_group_cost, then a hash of its name, which keeps a group together); within a group,
