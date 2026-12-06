@@ -396,6 +396,8 @@ public:
   void handle_transactions(const vector<std::shared_ptr<hive::chain::full_transaction_type>>& transactions, const int64_t block_num);
   void replay_wal_if_necessary();
   void inform_hfm_about_starting();
+  void refuse_mid_chain_start_into_empty_database();
+  bool is_any_block_dumped();
   bool need_initialize_database( uint32_t block_num );
   void initialize_db();
   void collect_account_operations(int64_t operation_id, const hive::protocol::operation& op, uint32_t block_num);
@@ -607,6 +609,34 @@ void sql_serializer_plugin_impl::inform_hfm_about_starting() {
   processor.join();
 }
 
+void sql_serializer_plugin_impl::refuse_mid_chain_start_into_empty_database() {
+  // init_database runs all_accounts_dumper only for psql-first-block > 1; without it, dumping from a
+  // later block into an empty database leaves every account created at or below the state head missing
+  const uint32_t state_head = chain_db.head_block_num();
+  if ( state_head == 0 || psql_first_block > 1 || is_any_block_dumped() )
+    return;
+
+  FC_THROW_EXCEPTION( fc::assert_exception,
+    "The HAF database holds no block, but the hived chain state is at head block ${n}: dumping from block ${next} would leave blocks and accounts at or below ${n} missing. "
+    "Either replay from block 0 (--force-replay, or remove the chain state), or start HAF mid-chain on purpose with --psql-first-block=${next}, which dumps every account.",
+    ("n", state_head)("next", state_head + 1) );
+}
+
+bool sql_serializer_plugin_impl::is_any_block_dumped() {
+  bool any_block = false;
+  queries_commit_data_processor block_checker( db_url, "Check if the database holds a block", "anyblock",
+    [&any_block](const data_processor::data_chunk_ptr&, transaction_controllers::transaction& tx) -> data_processor::data_processing_status {
+      any_block = !tx.exec( "SELECT 1 FROM hafd.blocks LIMIT 1" ).empty();
+      return data_processor::data_processing_status();
+    }
+    , nullptr
+    , theApp
+  );
+  block_checker.trigger( nullptr, 0 );
+  block_checker.join();
+  return any_block;
+}
+
 void sql_serializer_plugin_impl::connect_signals()
 {
   // data collection
@@ -668,6 +698,7 @@ void sql_serializer_plugin_impl::on_pre_apply_block(const block_notification& no
     try
     {
       replay_wal_if_necessary();
+      refuse_mid_chain_start_into_empty_database();
       inform_hfm_about_starting();
     }
     catch( const fc::exception& e )
