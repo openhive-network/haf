@@ -1,8 +1,10 @@
 -- hive.index_restore_order on the indexes of hafd.operations as hafbe registers them with
--- hive.register_index_dependency, which stores the commands lowercased: the three comment_search_permlink*
--- indexes, of different predicates, are a group (hive.index_restore_group) of the most work, so the sessions
--- restoring the table claim them first and one after another, also with hafbe's block search indexes
--- registered, which read the operation body as well. hive.proc_restore_indexes builds them all.
+-- hive.register_index_dependency, which stores the commands lowercased: hive_operations_op_type_id_block_num,
+-- of every row in random key order, is claimed first (hive.index_restore_rank 0); then the three
+-- comment_search_permlink* indexes, of different predicates, are a group (hive.index_restore_group) of the most
+-- work among those reading the operation body, so the sessions restoring the table claim them next and one after
+-- another, also with hafbe's block search indexes registered, which read the operation body as well; the indexes
+-- of every row in block order come after those. hive.proc_restore_indexes builds them all.
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -102,12 +104,21 @@ BEGIN
     ASSERT ( SELECT bool_and( command = lower( command ) ) FROM hafd.indexes_constraints
              WHERE contexts @> ARRAY[ ( SELECT id FROM hafd.contexts WHERE name = 'hafbe_app' ) ] ),
         'The registered commands are not stored lowercased';
-    ASSERT __order.names[ 1:3 ] = __trio,
-        format( 'The comment_search_permlink indexes are not claimed first and together: %s', __order.names );
-    ASSERT __order.names_with_blocksearch[ 1:3 ] = __trio,
-        format( 'The comment_search_permlink indexes are not claimed first and together beside the block search indexes: %s', __order.names_with_blocksearch );
-    ASSERT __order.names_with_blocksearch[ 4 ] = 'hive_operations_delete_comment_author_permlink',
+    ASSERT __order.names[ 1 ] = 'hive_operations_op_type_id_block_num',
+        format( 'The index of every row in random key order is not claimed first: %s', __order.names );
+    ASSERT __order.names[ 2:4 ] = __trio,
+        format( 'The comment_search_permlink indexes are not claimed next and together: %s', __order.names );
+    ASSERT __order.names[ 5:6 ] <@ ARRAY[ 'hive_operations_block_num_id_idx', 'hive_operations_block_num_trx_in_block_idx' ]
+       AND cardinality( __order.names ) = 6,
+        format( 'The indexes of every row in block order are not claimed after those reading the operation body: %s', __order.names );
+    ASSERT __order.names_with_blocksearch[ 2:4 ] = __trio,
+        format( 'The comment_search_permlink indexes are not claimed together beside the block search indexes: %s', __order.names_with_blocksearch );
+    ASSERT __order.names_with_blocksearch[ 5 ] = 'hive_operations_delete_comment_author_permlink',
         format( 'The block search index of two operation types is not claimed before those of one: %s', __order.names_with_blocksearch );
+    ASSERT hive.index_restore_rank( 'hafd.operations', ( SELECT command FROM hafd.indexes_constraints WHERE index_constraint_name = 'hive_operations_block_num_id_idx' ) ) = 2,
+        'An index of every row in block order is not ranked after those reading the operation body';
+    ASSERT hive.index_restore_rank( 'hafd.operations', 'create index a on hafd.operations (id) where op_type_id = 1' ) = 3,
+        'A partial index is not ranked last';
 
     ASSERT hive.index_restore_predicate( 'create index a on hafd.operations using btree (id) where op_type_id = 1' ) = 'op_type_id = 1',
         'No predicate in a lowercase command';

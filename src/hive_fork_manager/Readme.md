@@ -480,8 +480,10 @@ reorder one at a time, gets one for every 8 threads beyond the first 8, at most 
 `max_parallel_workers / max_parallel_maintenance_workers - 2`, so that its builds leave one build's parallel
 workers to the other tables (2 on 32 threads with 16 workers, 4 per build). The other tables get none, because
 their index builds already run alongside each other. A table's plain indexes are built in
-`hive.index_restore_order(table, command)`, longest first by estimate: those that read the operation body,
-then those of every row, then the partial ones. Within each, a group of indexes named after one of them
+`hive.index_restore_order(table, command)`, longest first by estimate (`hive.index_restore_rank`): those of every
+row whose key is random with respect to the insert order (`hive_operations_op_type_id_block_num`), which sort and
+write every row and so slow the most when they run late beside the others, then those that read the operation
+body, then those of every row in block order, then the partial ones. Within each, a group of indexes named after one of them
 (`hive.index_restore_group`, e.g. `hive_operations_comment_search_permlink` with its `..._author` and
 `..._parent_author`) is built one index after another, so that the sessions build them at once and share their
 scans of the table (`synchronize_seqscans`): the group of the most estimated work first, and in it the index of
@@ -489,7 +491,13 @@ the most. The estimate (`hive.index_restore_cost`) is the operation types the pr
 references to the operation body, read from the command as stored, in any case. The restore logs the order it
 chose with each index's class, group and costs (`Index build order of ...`), and every session,
 the restore's and each helper's, logs the start and the end of each build it runs, tagged with the session
-(`Index restore of hafd.operations (helper 2): ...`). The setting
+(`Index restore of hafd.operations (helper 2): ...`). While the restore runs, `hived` samples the table's builds
+every 5 seconds on a connection of its own (`hive.index_build_samples`, from `pg_stat_progress_create_index` and
+`pg_stat_activity`), and logs a line for each build once it ends, tagged with the session that ran it: the most
+parallel workers it ran with, the heap blocks its scan covered and scanned, and the share of its leader's and
+workers' samples spent waiting for I/O, e.g. `Index restore of hafd.operations (helper 2): build of
+hive_operations_op_type_id_block_num on hafd.operations: 4 parallel workers launched (most sampled), ...`. A build
+shorter than the interval is not sampled. The setting
 `hive.index_restore_helpers`, e.g. `ALTER DATABASE haf_block_log SET hive.index_restore_helpers = '2';`,
 sets the number for every table, and `'0'` turns helpers off. Each index build can also use PostgreSQL's
 parallel maintenance workers (`max_parallel_maintenance_workers`), set for the database or role in the
@@ -511,6 +519,16 @@ other table starts at most one build on those slots, `hafd.operations` too (none
 once beside the builds the cap allows, 0 by default. The copy-back is one stream that bounds the restore, and
 builds beside it compete for its disks: two partial builds beside it made it a fifth slower, so set it, for
 the database or role, only where the disks have room to spare.
+
+Applications read the same disks. `hive.is_index_phase_heavy()` is true while `hived` restores the indexes of
+`hafd.operations` or `hafd.account_operations`; an application may poll it to put off its own heavy work, such as
+its index builds and vacuums. The setting `hive.index_phase_app_holdback`, unset by default, holds back a group of
+contexts that processes blocks early (`hive.app_context_set_early_block_processing`) while that is true and the
+group is more than the setting's number of blocks behind HAF's irreversible head (`0` holds back every such group):
+`hive.app_next_iteration` and `hive.app_next_block` wait as for an instance that is not ready. The applications'
+sessions read it, so set it for the database or role, e.g.
+`ALTER DATABASE haf_block_log SET hive.index_phase_app_holdback = '100000';`, once the logged builds show that
+the applications' reads slow them down.
 
 Before it starts, `hive.account_operations_reorder_space_suffices()` compares that need, twice
 `pg_relation_size('hafd.account_operations')` plus a margin, with the setting

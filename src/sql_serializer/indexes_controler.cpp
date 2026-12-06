@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -391,6 +392,160 @@ private:
   std::shared_ptr<std::promise<void>> _promise;
 };
 
+const std::chrono::seconds INDEX_BUILD_SAMPLE_INTERVAL = std::chrono::seconds(5);
+
+// Samples the index builds of a table on a connection of its own (hive.index_build_samples) while the table's
+// indexes are restored, and logs a line for each build once it ends: the most parallel workers it ran with, the heap
+// blocks its scan covered, and the share of its leader's and workers' samples spent waiting for I/O. A line is tagged
+// with the session that ran the build, once the session told its backend (name_session). The builds still running
+// when the sampler stops are logged then. Sampling stops at its first failure, which does not fail the restore.
+class index_build_sampler
+{
+public:
+  index_build_sampler() = default;
+  index_build_sampler(const index_build_sampler&) = delete;
+  index_build_sampler& operator=(const index_build_sampler&) = delete;
+
+  ~index_build_sampler()
+  {
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      _stopping = true;
+    }
+    _stop.notify_all();
+    if (_thread.joinable())
+      _thread.join();
+  }
+
+  void start(const std::string& db_url, const std::string& table_name)
+  {
+    _thread = std::thread([this, db_url, table_name]() { run(db_url, table_name); });
+  }
+
+  void name_session(int backend_pid, const std::string& session)
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _sessions[backend_pid] = session;
+  }
+
+private:
+  struct build
+  {
+    std::string index_name;
+    std::string relation;
+    fc::time_point first_seen;
+    fc::time_point last_seen;
+    int max_workers = 0;
+    int64_t samples = 0;
+    int64_t session_samples = 0;
+    int64_t io_waits = 0;
+    int64_t blocks_total = 0;
+    int64_t blocks_done = 0;
+  };
+
+  void run(const std::string& db_url, const std::string& table_name)
+  {
+    std::map<int, build> builds;
+    try
+    {
+      pqxx::connection conn(db_url);
+      pqxx::nontransaction tx(conn);
+      while (!wait_for_stop(INDEX_BUILD_SAMPLE_INTERVAL))
+        sample(tx, table_name, builds);
+    }
+    catch (const std::exception& e)
+    {
+      wlog("Not sampling the index builds of ${table_name} any more: ${e}", (table_name)("e", e.what()));
+    }
+    for (const auto& [pid, b] : builds)
+      log_build(table_name, pid, b);
+  }
+
+  bool wait_for_stop(std::chrono::seconds interval)
+  {
+    std::unique_lock<std::mutex> lock(_mutex);
+    return _stop.wait_for(lock, interval, [this]() { return _stopping; });
+  }
+
+  void sample(pqxx::nontransaction& tx, const std::string& table_name, std::map<int, build>& builds)
+  {
+    const fc::time_point now = fc::time_point::now();
+    const pqxx::result rows = tx.exec_params("SELECT * FROM hive.index_build_samples( $1 )", table_name);
+    std::set<int> seen;
+    for (const auto& row : rows)
+    {
+      const int pid = row["pid"].as<int>();
+      const std::string index_name = row["index_name"].is_null() ? std::string() : row["index_name"].as<std::string>();
+      const std::string relation = row["relation"].as<std::string>();
+      const int64_t blocks_total = row["blocks_total"].is_null() ? 0 : row["blocks_total"].as<int64_t>();
+      const int64_t blocks_done = row["blocks_done"].is_null() ? 0 : row["blocks_done"].as<int64_t>();
+      seen.insert(pid);
+
+      auto it = builds.find(pid);
+      // the session went on to another build between two samples
+      if (it != builds.end() && (it->second.index_name != index_name || it->second.relation != relation
+                                 || (index_name.empty() && blocks_done < it->second.blocks_done)))
+      {
+        log_build(table_name, pid, it->second);
+        builds.erase(it);
+        it = builds.end();
+      }
+      if (it == builds.end())
+      {
+        build b;
+        b.index_name = index_name;
+        b.relation = relation;
+        b.first_seen = now;
+        it = builds.emplace(pid, std::move(b)).first;
+      }
+
+      build& b = it->second;
+      const int workers = row["workers"].as<int>();
+      b.last_seen = now;
+      b.max_workers = std::max(b.max_workers, workers);
+      ++b.samples;
+      b.session_samples += 1 + workers;
+      b.io_waits += row["io_waits"].as<int>();
+      b.blocks_total = std::max(b.blocks_total, blocks_total);
+      b.blocks_done = std::max(b.blocks_done, blocks_done);
+    }
+
+    for (auto it = builds.begin(); it != builds.end();)
+    {
+      if (seen.count(it->first))
+      {
+        ++it;
+        continue;
+      }
+      log_build(table_name, it->first, it->second);
+      it = builds.erase(it);
+    }
+  }
+
+  void log_build(const std::string& table_name, int pid, const build& b)
+  {
+    std::string session;
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      const auto it = _sessions.find(pid);
+      session = it == _sessions.end() ? "pid " + std::to_string(pid) : it->second;
+    }
+    const std::string built = b.index_name.empty() ? "an index" : b.index_name;
+    const int64_t io_wait_percent = b.session_samples > 0 ? 100 * b.io_waits / b.session_samples : 0;
+    ilog("Index restore of ${table_name} (${session}): build of ${built} on ${relation}: ${workers} parallel workers launched (most sampled), "
+         "${blocks_done} of ${blocks_total} heap blocks scanned, waiting for I/O in ${io_wait_percent}% of its sessions' samples, "
+         "sampled ${samples} times over ${seconds}s",
+      (table_name)(session)(built)("relation", b.relation)("workers", b.max_workers)("blocks_done", b.blocks_done)
+      ("blocks_total", b.blocks_total)(io_wait_percent)("samples", b.samples)("seconds", (b.last_seen - b.first_seen).to_seconds()));
+  }
+
+  std::thread _thread;
+  std::mutex _mutex;
+  std::condition_variable _stop;
+  bool _stopping = false;
+  std::map<int, std::string> _sessions;
+};
+
 // Runs hive.proc_help_restore_indexes on connections of its own and joins them when destroyed.
 // A helper that fails loses no work: the restore it helps does what the helper left uncommitted.
 class index_restore_helpers
@@ -406,15 +561,17 @@ public:
       thread.join();
   }
 
-  void start(const std::string& db_url, const std::string& table_name, int count)
+  // sampler, which tags the log lines of the helpers' builds, must outlive the helpers' threads.
+  void start(const std::string& db_url, const std::string& table_name, int count, index_build_sampler& sampler)
   {
     for (int i = 0; i < count; ++i)
-      _threads.emplace_back([db_url, table_name, session = "helper " + std::to_string(i + 1)]()
+      _threads.emplace_back([db_url, table_name, session = "helper " + std::to_string(i + 1), &sampler]()
       {
         try
         {
           pqxx::connection conn(db_url);
           log_index_restore_notices(conn, table_name, session);
+          sampler.name_session(conn.backendpid(), session);
           pqxx::nontransaction tx(conn);
           const auto start_time = fc::time_point::now();
           tx.exec("CALL hive.proc_help_restore_indexes( " + tx.quote(table_name) + " );");
@@ -1140,10 +1297,14 @@ indexes_controler::start_restore_indexes( const std::string& table_name, std::st
     ilog("Attempting to execute query: `${query}`...", ("query", query ) );
     const auto start_time = fc::time_point::now();
     restore_lock_signal lock_signal( lock_taken );
+    // declared before the helpers, so that it logs their last builds once they are joined
+    index_build_sampler sampler;
     // declared before the connection, so that its close releases the lock that ends the helpers before they are joined
     index_restore_helpers helpers;
     pqxx::connection conn(db_url);
     log_index_restore_notices( conn, table_name, "restore" );
+    sampler.name_session( conn.backendpid(), "restore" );
+    sampler.start( db_url, table_name );
     pqxx::nontransaction tx(conn);
     if ( is_account_operations )
     {
@@ -1157,7 +1318,7 @@ indexes_controler::start_restore_indexes( const std::string& table_name, std::st
       table_name, static_cast<int>( std::thread::hardware_concurrency() ) )[0]["helpers"].as<int>();
     if ( helper_count > 0 )
       ilog( "Restoring the indexes of ${table_name} with ${helper_count} helper connections", (table_name)(helper_count) );
-    helpers.start( db_url, table_name, helper_count );
+    helpers.start( db_url, table_name, helper_count, sampler );
     tx.exec( query );
     const std::string copyback_state = is_account_operations
       ? tx.exec( "SELECT COALESCE( hive.account_operations_copyback_state(), '' ) AS state" )[0]["state"].as<std::string>()
