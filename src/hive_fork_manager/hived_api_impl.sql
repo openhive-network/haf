@@ -1643,6 +1643,17 @@ $function$
 LANGUAGE plpgsql VOLATILE
 ;
 
+-- The advisory lock that hive.restore_index holds, shared, for its transaction while it builds the index or
+-- constraint _index_constraint_name of the table, by which hive.index_build_samples names the build of a session.
+CREATE OR REPLACE FUNCTION hive.index_build_lock_key( in _table_name TEXT, in _index_constraint_name TEXT )
+RETURNS BIGINT
+AS
+$function$
+  SELECT hashtextextended( format( 'hive.restore_index %s %s', _table_name, _index_constraint_name ), 0 );
+$function$
+LANGUAGE sql IMMUTABLE
+;
+
 -- Builds one saved index or PK/UNIQUE constraint and marks it 'created'.
 CREATE OR REPLACE FUNCTION hive.restore_index( in _command TEXT )
 RETURNS VOID
@@ -1654,6 +1665,8 @@ DECLARE
 BEGIN
   RAISE NOTICE 'Restoring index: %', _command;
   UPDATE hafd.indexes_constraints SET status = 'creating' WHERE command = _command;
+  PERFORM pg_advisory_xact_lock_shared( hive.index_build_lock_key( table_name, index_constraint_name ) )
+  FROM hafd.indexes_constraints WHERE command = _command;
   __start_time := clock_timestamp();
   -- ADD CONSTRAINT would hold an ACCESS EXCLUSIVE lock for the whole index build, stalling apps that
   -- read the table while the restore runs; CREATE INDEX only takes a SHARE lock, and attaching the
@@ -1781,6 +1794,39 @@ $function$
   SELECT hashtextextended( 'hive.proc_restore_indexes ' || _table_name, 0 );
 $function$
 LANGUAGE sql IMMUTABLE
+;
+
+-- One row for each index build of the table, or of one of its partitions, that runs now, as another session sees it
+-- (pg_stat_progress_create_index): the backend that leads it, the index or constraint it builds when hive.restore_index
+-- runs it (hive.index_build_lock_key, since its 'creating' status is not committed before the build), NULL otherwise, e.g. for a partition's index, the relation it builds the index
+-- on, the phase of the build, the parallel workers that run it now, how many of its leader and workers wait for I/O,
+-- and the heap blocks of the relation its scan covers and has scanned. hived samples it while it restores the table's
+-- indexes and logs, for each build, the most workers it saw and the share of the samples spent in I/O waits.
+-- Sees the builds of the caller's role, or of every role with pg_read_all_stats.
+CREATE OR REPLACE FUNCTION hive.index_build_samples( in _table_name TEXT )
+RETURNS TABLE( pid INTEGER, index_name TEXT, relation TEXT, phase TEXT, workers INTEGER, io_waits INTEGER, blocks_total BIGINT, blocks_done BIGINT )
+AS
+$function$
+  SELECT p.pid
+       , ( SELECT ic.index_constraint_name FROM hafd.indexes_constraints ic
+           JOIN pg_locks l ON l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.pid = p.pid AND l.database = p.datid
+                          AND l.classid::BIGINT = ( hive.index_build_lock_key( ic.table_name, ic.index_constraint_name ) >> 32 ) & 4294967295
+                          AND l.objid::BIGINT = hive.index_build_lock_key( ic.table_name, ic.index_constraint_name ) & 4294967295
+           WHERE ic.table_name = _table_name
+           LIMIT 1 )
+       , p.relid::regclass::TEXT
+       , p.phase
+       , ( SELECT count(*) FROM pg_stat_activity a WHERE a.leader_pid = p.pid AND a.pid <> p.pid )::INTEGER
+       , ( SELECT count(*) FROM pg_stat_activity a
+           WHERE ( a.pid = p.pid OR a.leader_pid = p.pid ) AND a.wait_event_type = 'IO' )::INTEGER
+       , p.blocks_total
+       , p.blocks_done
+  FROM pg_stat_progress_create_index p
+  WHERE p.datid = ( SELECT oid FROM pg_database WHERE datname = current_database() )
+    AND ( p.relid = _table_name::regclass OR p.relid IN ( SELECT t.relid FROM pg_partition_tree( _table_name::regclass ) t ) )
+  ORDER BY p.pid;
+$function$
+LANGUAGE sql STABLE
 ;
 
 -- How many sessions hived runs hive.proc_help_restore_indexes in alongside its post-replay
@@ -2117,12 +2163,37 @@ $function$
 LANGUAGE sql STABLE
 ;
 
+-- The rank of the table's plain index in hive.index_restore_order, lowest first: 0 for an index of every row whose
+-- key is random with respect to the table's insert order (hive.default_massive_sync_index_class 'defer', e.g.
+-- hive_operations_op_type_id_block_num), 1 for an index whose key or predicate reads the operation body, 2 for
+-- another index of every row, whose key follows the insert order, and 3 for a partial index (hive.index_restore_class).
+-- Every build reads the whole table, and the builds of hafd.operations are bound by those reads: three of them at
+-- once took as long each as the three one after another. Of the builds, the one of every row in random key order
+-- also sorts and writes every row, in runs that spill to disk, so it slows the most when it runs late beside the
+-- others; claimed first, it no longer ends the restore alone on an otherwise idle host.
+CREATE OR REPLACE FUNCTION hive.index_restore_rank( in _table_name TEXT, in _command TEXT )
+RETURNS INTEGER
+AS
+$function$
+  SELECT CASE hive.index_restore_class( _command )
+           WHEN 0 THEN 1
+           WHEN 1 THEN CASE WHEN hive.default_massive_sync_index_class(
+                                   _table_name, ( SELECT index_constraint_name FROM hafd.indexes_constraints
+                                                  WHERE table_name = _table_name AND command = _command LIMIT 1 ) )
+                                 IS NOT DISTINCT FROM 'keep' THEN 2 ELSE 0 END
+           ELSE 3
+         END;
+$function$
+LANGUAGE sql STABLE
+;
+
 -- The order in which hive.restore_next_index claims the plain indexes of the table, lowest first: an estimate
 -- of how long each takes to build, longest first, so that, with helpers, the longest builds start at once
--- and the short ones fill in at the end. The build time is not known before the build, so: an index whose
--- key or predicate reads the operation body, which each row has to be decoded for, first; then an index
--- of every row of the table; then a partial index, which sorts only the rows its predicate selects
--- (hive.index_restore_class). Within each, the groups of indexes (hive.index_restore_group) one after another,
+-- and the short ones fill in at the end. The build time is not known before the build, so by rank
+-- (hive.index_restore_rank): an index of every row in random key order, which sorts and writes every row, first;
+-- then an index whose key or predicate reads the operation body, which each row it selects has to be decoded for;
+-- then an index of every row in insert order; then a partial index, which sorts only the rows its predicate selects.
+-- Within each, the groups of indexes (hive.index_restore_group) one after another,
 -- so that the sessions start a group's builds at once and share their scans of the table
 -- (synchronize_seqscans) and of the rows they decode, the group of the most work first
 -- (hive.index_restore_group_cost, then a hash of its name, which keeps a group together); within a group,
@@ -2131,7 +2202,7 @@ CREATE OR REPLACE FUNCTION hive.index_restore_order( in _table_name TEXT, in _co
 RETURNS INTEGER[]
 AS
 $function$
-  SELECT ARRAY[ hive.index_restore_class( _command )
+  SELECT ARRAY[ hive.index_restore_rank( _table_name, _command )
               , -COALESCE( hive.index_restore_group_cost( _table_name, hive.index_restore_class( _command ), g.name )
                          , hive.index_restore_cost( _command ) )
               , hashtext( COALESCE( g.name, _command ) )
@@ -2285,7 +2356,8 @@ BEGIN
   PERFORM pg_advisory_lock( __lock_key );
   PERFORM hive.reset_interrupted_index_restores( _table_name );
   RAISE NOTICE 'Index build order of %: %', _table_name, COALESCE( (
-    SELECT string_agg( format( '%s (class %s, group %s of cost %s, cost %s)', index_constraint_name
+    SELECT string_agg( format( '%s (rank %s, class %s, group %s of cost %s, cost %s)', index_constraint_name
+                             , hive.index_restore_rank( table_name, command )
                              , hive.index_restore_class( command ), hive.index_restore_group( table_name, command )
                              , hive.index_restore_group_cost( table_name, hive.index_restore_class( command )
                                                             , hive.index_restore_group( table_name, command ) )

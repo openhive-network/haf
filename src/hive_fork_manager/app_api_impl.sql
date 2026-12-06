@@ -49,9 +49,65 @@ END
 $BODY$
 LANGUAGE plpgsql STABLE;
 
+--- Returns true while hived restores the indexes of hafd.operations or hafd.account_operations after a massive
+--- sync (hive.index_restore_lock_key): the heavy part of the index phase, whose builds are bound by reads of the
+--- disks that the applications read and write too. An application may poll it to put off its own heavy work,
+--- e.g. its index builds and vacuums.
+CREATE OR REPLACE FUNCTION hive.is_index_phase_heavy()
+RETURNS BOOLEAN
+AS
+$BODY$
+BEGIN
+  RETURN hive.is_advisory_lock_granted( hive.index_restore_lock_key( 'hafd.operations' ) )
+      OR hive.is_advisory_lock_granted( hive.index_restore_lock_key( 'hafd.account_operations' ) );
+END
+$BODY$
+LANGUAGE plpgsql STABLE;
+
+--- The lead, in blocks behind HAF's irreversible head, beyond which a group of contexts processing blocks early
+--- (hive.app_context_set_early_block_processing) waits while hive.is_index_phase_heavy(): the custom setting
+--- hive.index_phase_app_holdback, 0 holding back every such group; NULL, holding back none, when it is unset,
+--- the default. The applications' sessions read it, so it is set for the database or role.
+CREATE OR REPLACE FUNCTION hive.index_phase_app_holdback()
+RETURNS INTEGER
+AS
+$BODY$
+DECLARE
+  __setting TEXT := NULLIF( current_setting( 'hive.index_phase_app_holdback', TRUE ), '' );
+BEGIN
+  IF __setting IS NULL THEN
+    RETURN NULL;
+  END IF;
+  IF __setting !~ '^[0-9]{1,9}$' THEN
+    RAISE EXCEPTION 'hive.index_phase_app_holdback must be a number of blocks, not ''%''', __setting;
+  END IF;
+  RETURN __setting::INTEGER;
+END
+$BODY$
+LANGUAGE plpgsql STABLE;
+
+--- Whether the group of contexts waits for the heavy part of the index phase to end: its oldest context is more
+--- than hive.index_phase_app_holdback() blocks behind HAF's irreversible head while hive.is_index_phase_heavy().
+CREATE OR REPLACE FUNCTION hive.is_held_back_in_index_phase( _context_names hive.contexts_group )
+RETURNS BOOLEAN
+AS
+$BODY$
+DECLARE
+  __holdback INTEGER := hive.index_phase_app_holdback();
+BEGIN
+  IF __holdback IS NULL THEN
+    RETURN FALSE;
+  END IF;
+  RETURN COALESCE( ( SELECT consistent_block FROM hafd.hive_state )
+                   - ( SELECT min( current_block_num ) FROM hafd.contexts WHERE name = ANY( _context_names ) ) > __holdback, FALSE )
+     AND hive.is_index_phase_heavy();
+END
+$BODY$
+LANGUAGE plpgsql STABLE;
+
 --- Readiness hive.app_next_iteration and hive.app_next_block wait for: hive.is_instance_ready(), or
 --- hive.is_instance_ready_for_block_processing() when every context of the group opted in with
---- hive.app_context_set_early_block_processing.
+--- hive.app_context_set_early_block_processing, unless hive.is_held_back_in_index_phase.
 CREATE OR REPLACE FUNCTION hive.is_instance_ready_for_contexts( _context_names hive.contexts_group )
 RETURNS BOOLEAN
 AS
@@ -62,7 +118,8 @@ BEGIN
   END IF;
 
   RETURN COALESCE( ( SELECT bool_and( early_block_processing ) FROM hafd.contexts WHERE name = ANY( _context_names ) ), FALSE )
-     AND hive.is_instance_ready_for_block_processing();
+     AND hive.is_instance_ready_for_block_processing()
+     AND NOT hive.is_held_back_in_index_phase( _context_names );
 END
 $BODY$
 LANGUAGE plpgsql STABLE;
