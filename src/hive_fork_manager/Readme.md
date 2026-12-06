@@ -1331,8 +1331,15 @@ until it is back within 75%, and one whose application does not move it for `psq
 not paced until it moves, so a stopped application cannot stall `hived`. A context finalizing or in a massive stage after its first
 (`processing_blocks` of `hive.massive_sync_contexts()`) is not paced, and pacing ends `psql-massive-sync-pacing-release-distance`
 blocks (default 2,000,000) before the end of the massive sync. Live sync is never paced, and `psql-massive-sync-pacing=false`
-ignores every registration (see src/sql_serializer/README.md). `NULL` or `0` clears the registration; a negative value raises.
-Only a role that may act as the context's owner can call it. Nothing is registered by default. Example: `SELECT hive.app_set_massive_sync_pacing( 'hivemind_app', 3000000 );`
+ignores every registration (see src/sql_serializer/README.md). In hived's default `psql-massive-sync-pacing-mode` `spread`, a context
+that trails the fastest paced context is measured against that context's block instead of the head, so HAF stays within the maximum lead
+of the fastest application. `NULL` or `0` clears the registration; a negative value raises.
+Only a role that may act as the context's owner can call it. Nothing is registered by default. A maximum lead of 100,000 to 300,000 blocks
+is recommended for an application that keeps up with the others: the lead buys the sharing of PostgreSQL's buffer cache, so it should be
+about the window that keeps the applications' working set in memory. In a steem-20 full replay (haf#600) a lead of 1,000,000 blocks and
+more doubled hivemind's waits on data file reads from 72M to 84M, and tightening it to 300,000 cut them by 30% within an hour. An
+application that is structurally slower than the others is better made faster than given a wide lead, which drops it out of the shared
+cache. Example: `SELECT hive.app_set_massive_sync_pacing( 'hivemind_app', 300000 );`
 
 #### hive.app_clear_massive_sync_pacing( _context )
 Clears the registration made with `hive.app_set_massive_sync_pacing`; `hived` stops pacing for the context at its next check.

@@ -43,6 +43,12 @@ BOOST_AUTO_TEST_CASE( modes_are_parsed_by_name )
   BOOST_CHECK_THROW( parse_pacing_mode( "fastest" ), std::invalid_argument );
 }
 
+BOOST_AUTO_TEST_CASE( spread_is_the_default_mode )
+{
+  BOOST_CHECK( pacing_rule::settings{}.mode == pacing_mode::spread );
+  BOOST_CHECK( pacing_rule( pacing_rule::settings{} ).mode() == pacing_mode::spread );
+}
+
 BOOST_AUTO_TEST_CASE( head_mode_bounds_every_context_by_the_last_block_it_may_be_given )
 {
   auto head = rule( pacing_mode::head );

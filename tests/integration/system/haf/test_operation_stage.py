@@ -53,9 +53,11 @@ _NodeArgumentsWithPacing = type(
         "__annotations__": {
             "psql_massive_sync_pacing_dense_ops_per_block": str | None,
             "psql_massive_sync_pacing_release_distance": str | None,
+            "psql_massive_sync_pacing_mode": str | None,
         },
         "psql_massive_sync_pacing_dense_ops_per_block": None,
         "psql_massive_sync_pacing_release_distance": None,
+        "psql_massive_sync_pacing_mode": None,
     },
 )
 
@@ -76,8 +78,8 @@ def hived_stages_operations() -> bool:
 
 
 def block_lead_arguments() -> tt.NodeArguments | None:
-    """Arguments that bound the lead by the blocks alone and pace the whole replay, which is far shorter than the
-    default release distance; none for a hived that does both anyway."""
+    """Arguments that bound the lead by the blocks alone, against the head (not the default spread mode), and pace the
+    whole replay, which is far shorter than the default release distance; none for a hived that does all anyway."""
     help_text = hived_help()
     dense_ops_per_block = (
         "0" if "--psql-massive-sync-pacing-dense-ops-per-block" in help_text else None
@@ -85,11 +87,13 @@ def block_lead_arguments() -> tt.NodeArguments | None:
     release_distance = (
         "0" if "--psql-massive-sync-pacing-release-distance" in help_text else None
     )
-    if dense_ops_per_block is None and release_distance is None:
+    mode = "head" if "--psql-massive-sync-pacing-mode" in help_text else None
+    if dense_ops_per_block is None and release_distance is None and mode is None:
         return None
     return _NodeArgumentsWithPacing(
         psql_massive_sync_pacing_dense_ops_per_block=dense_ops_per_block,
         psql_massive_sync_pacing_release_distance=release_distance,
+        psql_massive_sync_pacing_mode=mode,
     )
 
 
