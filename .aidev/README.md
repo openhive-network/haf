@@ -152,9 +152,10 @@ the candidate's `scripts/setup_db.sh`. Every `HafNode` database is a copy of
 every test connects to the candidate's `hive.connect()` and the rest of its SQL.
 
 **The candidate's libhfm.** The suite's image is pinned, so its libhfm is not built
-from the candidate, and a candidate cannot re-pin it in its own gate (aidev holds a
-re-pin of a suite declaring no `image_inputs`, and a re-pin per new C symbol would
-need a person each time). Instead the image AIDEV builds from the candidate's tree
+from the candidate, and re-pinning it is no way to get the candidate's: its libhfm is
+the testnet base image's (`runtime/Dockerfile.system`'s `FROM`), and no published
+image holds a candidate's library before its commit lands, so a re-pin per new C
+symbol would trail every change that adds one. Instead the image AIDEV builds from the candidate's tree
 (*The test runtime image*) carries a libhfm built for the testnet
 (`/home/hived/aidev/testnet-libhfm/`, with the hash of the
 `src/hive_fork_manager/shared_lib` sources it was built from), and it reaches the
@@ -197,9 +198,11 @@ the candidate's SQL needs that it lacks is `haf-system/libhfm-symbols`, whose
 message says why the candidate's library was not used and how to get it.
 `libhfm-symbols` is never quarantined.
 
-Why it is done this way: the suite's image is a protected pin that declares no
-`image_inputs`, so a change cannot re-pin it in its own gate, and a C function the
-candidate adds would otherwise fail the suite until a person re-pinned it. The
+Why it is done this way: the suite's image is a protected pin whose libhfm is a
+published testnet image's, so no re-pin in a change's own gate can carry that change's
+library (its `image_inputs` pair a re-pin with a lock or Dockerfile change, not with
+C sources), and a C function the candidate adds would otherwise fail the suite until a
+person re-pinned it after the change landed. The
 candidate's testnet libhfm is therefore built by `.aidev/runtime/Dockerfile.source`
 and handed over through `test-results/testnet-libhfm/`, guarded by the hash of the
 `shared_lib` sources so a library from other sources is never installed. The suite
@@ -310,7 +313,12 @@ candidate's run (*The candidate's hived*); libhfm is the
 candidate's when it reaches the suite (*The candidate's libhfm*). Re-pin the image when
 its hived should follow develop (test-only changes keep running it), and rebuild it
 **in the same commit** as any change to haf-local-tools' `pyproject.toml` or
-`poetry.lock` (until then the suite fails as `haf-system/environment`):
+`poetry.lock` (until then the suite fails as `haf-system/environment`). The suite
+declares those two files and `runtime/Dockerfile.system`, the inputs `build.sh --system`
+hashes, as its `image_inputs`, so a commit that moves one of them and re-pins `image:`
+runs its gate in its own image (a paired bump, no approval needed). A re-pin that moves
+none of them is refused unless a maintainer approves the run, and a lock bump without
+the re-pin still fails as `haf-system/environment`:
 
 ```bash
 .aidev/runtime/build.sh --system --push   # registry digest if aidev-<input hash> exists, else build + push

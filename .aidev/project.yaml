@@ -120,6 +120,12 @@ verification:
         # requires; it keeps af18c3a1's #433/#468 fixes, #482's contexts compactor and #550/#552's
         # massive sync vacuum) with the haf-local-tools venv: .aidev/runtime/build.sh --system --push.
         image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:dcf041cc6f87f75dbc213ce94964f85430ac4c115a9a748904859112aebacaff"
+        # What build.sh --system hashes into the image's tag: a commit that moves one of
+        # these and re-pins `image` with it runs in its own image (a paired bump); a re-pin
+        # without one still needs a maintainer's approval.
+        image_inputs: [".aidev/runtime/Dockerfile.system",
+                       "tests/integration/haf-local-tools/poetry.lock",
+                       "tests/integration/haf-local-tools/pyproject.toml"]
         select: [".aidev/haf-system-select.sh"]
         # Its container has no network and no docker, so the host copies the
         # candidate's testnet libhfm, and for a change to hived's compiled inputs its
