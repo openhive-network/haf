@@ -97,9 +97,23 @@ $BODY$
     ) f
 $BODY$;
 
+-- The bytes a chunk not staged yet is estimated at: the average staged chunk, or before any is staged hafd.operations'
+-- average 10,000 blocks.
+CREATE OR REPLACE FUNCTION hive.operation_stage_chunk_estimate()
+    RETURNS BIGINT
+    LANGUAGE sql
+    STABLE
+AS
+$BODY$
+    SELECT COALESCE(
+          ( SELECT AVG( sc.bytes )::BIGINT FROM hafd.operation_stage_chunks sc )
+        , ( SELECT pg_table_size( 'hafd.operations' ) * 10000 / GREATEST( COALESCE( MAX( hs.consistent_block ), 0 ), 1 ) FROM hafd.hive_state hs )
+    )
+$BODY$;
+
 -- The consumers of the stage, the slowest first. needed_bytes is the size of the chunks a consumer still needs, from
 -- the one holding its next block to the stage's front (hive.operation_stage_front); a chunk not staged yet counts as
--- the average staged chunk, or before any is staged as hafd.operations' average 10,000 blocks. A consumer that needs
+-- hive.operation_stage_chunk_estimate(). A consumer that needs
 -- more than _cap_bytes is not retained: the stage ignores it until it catches up.
 -- _ignored names the consumers the caller ignores already. With hysteresis, so that a consumer whose need hovers at the
 -- cap is not retained and ignored by turns, one of them is retained again only once it needs _margin_blocks' worth of
@@ -113,17 +127,10 @@ AS
 $BODY$
 DECLARE
     __front INTEGER := hive.operation_stage_front( _lookahead_blocks );
-    __chunk_bytes BIGINT;
+    __chunk_bytes BIGINT := hive.operation_stage_chunk_estimate();
 BEGIN
     IF __front IS NULL THEN
         RETURN;
-    END IF;
-
-    SELECT AVG( sc.bytes )::BIGINT INTO __chunk_bytes FROM hafd.operation_stage_chunks sc;
-    IF __chunk_bytes IS NULL THEN
-        SELECT pg_table_size( 'hafd.operations' ) * 10000 / GREATEST( COALESCE( MAX( hs.consistent_block ), 0 ), 1 )
-        INTO __chunk_bytes
-        FROM hafd.hive_state hs;
     END IF;
 
     RETURN QUERY
@@ -144,6 +151,28 @@ BEGIN
     ) w
     ORDER BY w.current_block_num, w.name;
 END;
+$BODY$;
+
+-- The lead massive sync pacing bounds each consumer of the stage by, so that a consumer it holds within it is never
+-- ignored for its need (hive.operation_stage_consumers): lead_bytes is what the consumer needs beyond the consumer that
+-- needs least, and max_lead_bytes what _cap_bytes holds beyond that one less _margin_blocks' worth of
+-- hive.operation_stage_chunk_estimate(), the margin under which an ignored consumer is retained again. A consumer
+-- within its max lead thus needs at least the margin less than the cap, which also absorbs the blocks HAF dumps after
+-- a pause begins. max_lead_bytes is NULL when the cap holds nothing beyond the consumer that needs least and the
+-- margin: no lead fits it, and pacing does not bound the consumers by the stage.
+CREATE OR REPLACE FUNCTION hive.operation_stage_leads( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _margin_blocks INTEGER )
+    RETURNS TABLE( name TEXT, lead_bytes BIGINT, max_lead_bytes BIGINT )
+    LANGUAGE sql
+    STABLE
+AS
+$BODY$
+    SELECT c.name
+        , c.needed_bytes - MIN( c.needed_bytes ) OVER ()
+        , NULLIF( GREATEST(
+              _cap_bytes - hive.operation_stage_chunk_estimate() * GREATEST( _margin_blocks, 0 ) / 10000 - MIN( c.needed_bytes ) OVER ()
+            , 0 ), 0 )
+    FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ) c
+    ORDER BY c.current_block_num, c.name
 $BODY$;
 
 -- The first block of the chunk hived's stager loads next, or NULL when there is none to load: the lowest chunk not
