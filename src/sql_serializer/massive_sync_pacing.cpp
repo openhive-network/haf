@@ -24,7 +24,7 @@ massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::applicati
   , _rule( pacing_settings.rule )
   , _release( pacing_settings.release_distance, std::move( sync_target ) )
 {
-  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind, unless it processes no blocks (finalizing or restoring its indexes) or did not move for ${st} s (0: never ignored); ${m}; a maximum lead of N blocks also allows N * ${d} operations; a consumer of the operation stage (psql-operation-stage ${so}) is also held within its cap less ${sm} blocks' worth of chunks; a context holding a pause for ${s} s is ignored; pacing ends ${r} blocks before the end of the massive sync (0: never); the contexts not live are logged every ${i} s",
+  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind, unless it processes no blocks (finalizing or restoring its indexes) or did not move for ${st} s (0: never ignored); ${m}; a maximum lead of N blocks also allows N * ${d} operations; a context that consumes the chunks of psql-operation-stage (${so}) is also held within psql-operation-stage-cap-mb less ${sm} blocks' worth of them; a context holding a pause for ${s} s is ignored; pacing ends ${r} blocks before the end of the massive sync (0: never); the contexts not live are logged every ${i} s",
     ( "m", describe_mode() )( "st", _settings.stall_time.count() )( "d", _settings.dense_operations_per_block )
     ( "sm", operation_stage::RETAIN_MARGIN_BLOCKS )( "so", _settings.stage.enabled )( "s", _settings.max_pause.count() )( "r", _settings.release_distance )( "i", SPREAD_LOG_INTERVAL.count() ) );
 }
