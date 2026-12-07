@@ -11,6 +11,12 @@
 
 namespace hive { namespace plugins { namespace sql_serializer {
 
+namespace {
+
+constexpr int64_t MB = 1024 * 1024;
+
+} // namespace
+
 massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::application& app, settings pacing_settings, massive_sync_release::target_reader sync_target )
   : _db_url( std::move( db_url ) )
   , _app( app )
@@ -18,8 +24,9 @@ massive_sync_pacing::massive_sync_pacing( std::string db_url, appbase::applicati
   , _rule( pacing_settings.rule )
   , _release( pacing_settings.release_distance, std::move( sync_target ) )
 {
-  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind, unless it processes no blocks (finalizing or restoring its indexes) or did not move for ${st} s (0: never ignored); ${m}; a maximum lead of N blocks also allows N * ${d} operations; a context holding a pause for ${s} s is ignored; pacing ends ${r} blocks before the end of the massive sync (0: never); the contexts not live are logged every ${i} s",
-    ( "m", describe_mode() )( "st", _settings.stall_time.count() )( "d", _settings.dense_operations_per_block )( "s", _settings.max_pause.count() )( "r", _settings.release_distance )( "i", SPREAD_LOG_INTERVAL.count() ) );
+  ilog( "Massive sync pacing is on: block dumping pauses while a context registered with hive.app_set_massive_sync_pacing is too far behind, unless it processes no blocks (finalizing or restoring its indexes) or did not move for ${st} s (0: never ignored); ${m}; a maximum lead of N blocks also allows N * ${d} operations; a consumer of the operation stage (psql-operation-stage ${so}) is also held within its cap less ${sm} blocks' worth of chunks; a context holding a pause for ${s} s is ignored; pacing ends ${r} blocks before the end of the massive sync (0: never); the contexts not live are logged every ${i} s",
+    ( "m", describe_mode() )( "st", _settings.stall_time.count() )( "d", _settings.dense_operations_per_block )
+    ( "sm", operation_stage::RETAIN_MARGIN_BLOCKS )( "so", _settings.stage.enabled )( "s", _settings.max_pause.count() )( "r", _settings.release_distance )( "i", SPREAD_LOG_INTERVAL.count() ) );
 }
 
 std::string massive_sync_pacing::describe_mode() const
@@ -54,6 +61,8 @@ std::string massive_sync_pacing::context_lag::describe_lead() const
     text << *lead_operations << " operations";
   else
     text << "uncounted operations";
+  if ( stage_max_lead_bytes )
+    text << ", " << stage_lead_bytes / MB << " MB of staged chunks";
   return text.str();
 }
 
@@ -69,6 +78,8 @@ std::string massive_sync_pacing::context_lag::describe_max_lead() const
   }
   if ( bound.slack )
     text << ", slack cap";
+  if ( stage_max_lead_bytes )
+    text << ", at most " << *stage_max_lead_bytes / MB << " MB of staged chunks";
   return text.str();
 }
 
@@ -185,6 +196,21 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
       lag.processing_blocks = row[ "processing_blocks" ].as< bool >();
       lag.last_active_at = row[ "last_active_at" ].as< std::string >( "" );
       lags.push_back( std::move( lag ) );
+    }
+
+    if ( _settings.stage.enabled )
+    {
+      if ( _stage_cap_bytes == 0 )
+        _stage_cap_bytes = operation_stage::cap_bytes( _settings.stage, tx );
+      for ( const auto& row : tx.exec_params( "SELECT name, lead_bytes, max_lead_bytes FROM hive.operation_stage_leads( $1, $2, $3 )"
+          , _stage_cap_bytes, operation_stage::LOOKAHEAD_BLOCKS, operation_stage::RETAIN_MARGIN_BLOCKS ) )
+      {
+        const auto lag = std::find_if( lags.begin(), lags.end(), [&row]( const context_lag& l ) { return l.name == row[ "name" ].as< std::string >(); } );
+        if ( lag == lags.end() || row[ "max_lead_bytes" ].is_null() )
+          continue;
+        lag->stage_lead_bytes = row[ "lead_bytes" ].as< int64_t >();
+        lag->stage_max_lead_bytes = row[ "max_lead_bytes" ].as< int64_t >();
+      }
     }
   }
   catch ( const pqxx::failure& e )

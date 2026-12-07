@@ -165,17 +165,19 @@ void operation_stage::drop_connections()
   source = std::move( _source );
 }
 
+int64_t operation_stage::cap_bytes( const settings& stage_settings, pqxx::transaction_base& tx )
+{
+  if ( stage_settings.cap_mb > 0 )
+    return stage_settings.cap_mb * MB;
+  return tx.exec( "SELECT pg_size_bytes( current_setting( 'shared_buffers' ) ) AS shared_buffers" )[ 0 ][ "shared_buffers" ].as< int64_t >() * CAP_PERCENT / 100;
+}
+
 void operation_stage::read_cap()
 {
   if ( _cap_bytes > 0 )
     return;
-  if ( _settings.cap_mb > 0 )
-  {
-    _cap_bytes = _settings.cap_mb * MB;
-    return;
-  }
   pqxx::nontransaction tx( *_conn );
-  _cap_bytes = tx.exec( "SELECT pg_size_bytes( current_setting( 'shared_buffers' ) ) AS shared_buffers" )[ 0 ][ "shared_buffers" ].as< int64_t >() * CAP_PERCENT / 100;
+  _cap_bytes = cap_bytes( _settings, tx );
 }
 
 void operation_stage::step()

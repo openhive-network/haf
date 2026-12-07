@@ -1090,7 +1090,7 @@ void sql_serializer_plugin::set_program_options(appbase::options_description &cl
                     ("psql-massive-sync-pacing-slack-factor", appbase::bpo::value<uint32_t>()->default_value( pacing_rule::settings{}.slack_factor ), "in psql-massive-sync-pacing-mode slack: the slack cap of a context that keeps up with the head, in times its maximum lead (blocks and operations)")
                     ("psql-massive-sync-pacing-dense-ops-per-block", appbase::bpo::value<uint32_t>()->default_value( massive_sync_pacing::settings{}.dense_operations_per_block ), "a context's maximum lead of N blocks for massive sync pacing also allows N times this many operations (rows of hafd.operations) in the blocks it trails by: it holds block dumping only while it trails by more than both, and is within 75% of its maximum lead once within 75% of either. So the blocks bound the lead where the chain has more operations per block than this, and in its sparse early range the context may trail by more blocks. 0 bounds the lead by the blocks alone")
                     ("psql-operation-stage", appbase::bpo::value<bool>()->default_value( operation_stage::settings{}.enabled ), "hived stages, once, the operations of the 10,000-block ranges that the contexts that called hive.app_attach_staged_operations, and are not in their live stage (attached or detached), are about to read: each range into an UNLOGGED chunk loaded by COPY FREEZE, dropped once every such context passed it. While hived dumps a massive sync, those contexts are given blocks only up to the last staged chunk boundary below its head. Without such contexts it only checks for them every 2 s. false never stages, so those contexts read hafd.operations themselves")
-                    ("psql-operation-stage-cap-mb", appbase::bpo::value<uint32_t>()->default_value( operation_stage::settings{}.cap_mb ), "MB the chunks of psql-operation-stage may take; a context that needs more is ignored, and reads hafd.operations itself, until it catches up. 0 takes 3% of shared_buffers")
+                    ("psql-operation-stage-cap-mb", appbase::bpo::value<uint32_t>()->default_value( operation_stage::settings{}.cap_mb ), "MB the chunks of psql-operation-stage may take; a context that needs more is ignored, and reads hafd.operations itself, until it catches up. Massive sync pacing holds a paced context within it, less 30,000 blocks' worth of chunks. 0 takes 3% of shared_buffers")
                     ;
 }
 
@@ -1118,6 +1118,10 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
               , "SQL database is in invalid state"
   );
 
+  const operation_stage::settings stage_settings{
+      options["psql-operation-stage"].as<bool>()
+    , options["psql-operation-stage-cap-mb"].as<uint32_t>()
+  };
   my = std::make_unique<detail::sql_serializer_plugin_impl>(
     options["psql-url"].as<fc::string>()
     , db
@@ -1167,11 +1171,9 @@ void sql_serializer_plugin::plugin_initialize(const boost::program_options::vari
             , std::chrono::seconds( options["psql-massive-sync-pacing-slack-window"].as<uint32_t>() )
             , options["psql-massive-sync-pacing-slack-factor"].as<uint32_t>()
           }
+        , stage_settings
       }
-    , operation_stage::settings{
-          options["psql-operation-stage"].as<bool>()
-        , options["psql-operation-stage-cap-mb"].as<uint32_t>()
-      }
+    , stage_settings
   );
 
   // settings

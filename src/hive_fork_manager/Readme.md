@@ -1219,6 +1219,13 @@ query of its rows, which `hived` streams by `COPY ... FREEZE` before `hive.opera
 `hive.operation_stage_release` drops the chunks no retained consumer needs, each with a lock timeout. Applications cannot call
 the last four.
 
+#### hive.operation_stage_leads( _cap_bytes, _lookahead_blocks, _margin_blocks ), hive.operation_stage_chunk_estimate()
+The lead by which `hived`'s massive sync pacing bounds each consumer of the stage, so that the stage never ignores a consumer the
+pacing holds: `lead_bytes` is what the consumer needs (`hive.operation_stage_consumers`) beyond the consumer that needs least, and
+`max_lead_bytes` what `_cap_bytes` holds beyond that one less `_margin_blocks`' worth of chunks, the margin under which an ignored
+consumer is retained again; `NULL` when the cap holds nothing beyond the two, so no lead fits. A chunk not staged yet counts as
+`hive.operation_stage_chunk_estimate()`: the average staged chunk, or before any is staged `hafd.operations`' average 10,000 blocks.
+
 #### hive.operation_stage_hold_key(), hive.operation_stage_hold( _current_block_num ), hive.operation_stage_take_coverage()
 While HAF dumps a massive sync, `hived`'s stager holds the session-level advisory lock `hive.operation_stage_hold_key()`, and
 `hive.operation_stage_hold( _current_block_num )` is the last block a consumer at `_current_block_num` may be given: with `B` the
