@@ -62,9 +62,7 @@ public:
   static constexpr int32_t LOOKAHEAD_BLOCKS = 20'000;
   // hysteresis: an ignored consumer is retained again only once it needs this many blocks' worth of chunks less than
   // the cap, or no more than the consumer that needs least; more than massive sync pacing's band of a 100,000-block
-  // max lead (25,000 blocks), so a consumer paced within it is not retained and ignored by turns. Massive sync pacing
-  // also holds a paced consumer within this margin under the cap (hive.operation_stage_leads), so that the stage never
-  // ignores it for trailing as far as its max lead lets it
+  // max lead (25,000 blocks), so a consumer paced within it is not retained and ignored by turns
   static constexpr int32_t RETAIN_MARGIN_BLOCKS = 30'000;
   static constexpr std::chrono::milliseconds DROP_LOCK_TIMEOUT{ 1'000 };
   static constexpr std::chrono::seconds STEP_INTERVAL{ 2 };

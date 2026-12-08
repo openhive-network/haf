@@ -1220,10 +1220,10 @@ query of its rows, which `hived` streams by `COPY ... FREEZE` before `hive.opera
 the last four.
 
 #### hive.operation_stage_leads( _cap_bytes, _lookahead_blocks, _margin_blocks ), hive.operation_stage_chunk_estimate()
-The lead by which `hived`'s massive sync pacing bounds each consumer of the stage, so that the stage never ignores a consumer the
-pacing holds: `lead_bytes` is what the consumer needs (`hive.operation_stage_consumers`) beyond the consumer that needs least, and
-`max_lead_bytes` what `_cap_bytes` holds beyond that one less `_margin_blocks`' worth of chunks, the margin under which an ignored
-consumer is retained again; `NULL` when the cap holds nothing beyond the two, so no lead fits. A chunk not staged yet counts as
+The staged chunks `hived`'s massive sync pacing logs with each stage consumer's lead; they do not bound the lead, so a consumer
+paced at its registered maximum lead may need more than the cap and be ignored. `lead_bytes` is what the consumer needs
+(`hive.operation_stage_consumers`) beyond the consumer that needs least, and `max_lead_bytes` what `_cap_bytes` holds beyond
+that one less `_margin_blocks`' worth of chunks, the margin under which an ignored consumer is retained again; `NULL` when the cap holds nothing beyond the two, so no lead fits. A chunk not staged yet counts as
 `hive.operation_stage_chunk_estimate()`: the average staged chunk, or before any is staged `hafd.operations`' average 10,000 blocks.
 
 #### hive.operation_stage_hold_key(), hive.operation_stage_hold( _current_block_num ), hive.operation_stage_take_coverage()

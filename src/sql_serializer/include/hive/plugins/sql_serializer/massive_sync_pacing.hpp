@@ -54,12 +54,11 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * only once it trails the fastest by its maximum lead; in slack mode a context that keeps up with HAF's head may trail
  * by slack_factor times its maximum lead. The density allowance applies in every mode, to the lead in force.
  *
- * A context that consumes the operation stage (with stage enabled) is also held within what the stage's byte cap keeps
- * for it, in every mode: it exceeds its maximum lead too once the chunks it needs beyond the consumer that needs least
- * exceed what the cap holds beyond that one less the stage's retain margin (hive.operation_stage_leads), and is within
- * its low watermark only once within LOW_WATERMARK_PERCENT of that as well. So the stage, which ignores a consumer that
- * needs more than its cap, never ignores one the pacing holds, and the margin absorbs the batches written after a pause
- * begins. Where the cap holds no lead beyond the margin, the stage does not bound the contexts.
+ * The operation stage's byte cap does not bound the lead: for a context that consumes the stage (with stage enabled),
+ * the chunks it needs beyond the consumer that needs least and what the cap holds beyond that one less the stage's
+ * retain margin (hive.operation_stage_leads) are only logged with its lead. A consumer that trails by more than the
+ * cap holds is ignored by the stage and reads hafd.operations itself, which costs less than holding HAF at a lead of
+ * a few chunks where chunks are large.
  *
  * A context is not paced while it processes no blocks (hive.massive_sync_contexts().processing_blocks): while it is
  * finalizing, or in a massive stage after its first, which starts near the head, where applications restore their
@@ -106,7 +105,7 @@ public:
     uint32_t release_distance = 2'000'000;
     // psql-massive-sync-pacing-mode and its parameters
     pacing_rule::settings rule;
-    // psql-operation-stage and psql-operation-stage-cap-mb: the stage whose cap bounds the lead of its consumers
+    // psql-operation-stage and psql-operation-stage-cap-mb: the stage whose consumers' staged chunks are logged
     operation_stage::settings stage;
   };
 
@@ -152,8 +151,9 @@ private:
     std::optional< int64_t > lead_operations;
     // how many blocks up to bound.reference hold bound.max_lead.operations; nullopt: not counted, or blocks only
     std::optional< int64_t > operations_lead_blocks;
-    // the bytes of operation stage chunks the context needs beyond the consumer that needs least, and the most the
-    // stage's cap lets it (hive.operation_stage_leads); nullopt: not a consumer, or the cap holds no lead
+    // the bytes of operation stage chunks the context needs beyond the consumer that needs least, and what the stage's
+    // cap holds for it (hive.operation_stage_leads); logged only, never paced on; nullopt: not a consumer, or the cap
+    // holds no lead
     int64_t stage_lead_bytes = 0;
     std::optional< int64_t > stage_max_lead_bytes;
 
@@ -161,17 +161,13 @@ private:
     bool paced() const { return registered() && processing_blocks; }
     int64_t lag() const { return head - current_block_num; }
     int64_t lead() const { return bound.reference - current_block_num; }
-    bool exceeds( int64_t percent ) const
-    {
-      return bound.max_lead.exceeded_by( lead(), lead_operations, percent )
-        || ( stage_max_lead_bytes && stage_lead_bytes * 100 > *stage_max_lead_bytes * percent );
-    }
+    bool exceeds( int64_t percent ) const { return bound.max_lead.exceeded_by( lead(), lead_operations, percent ); }
     pacing_rule::position position() const { return { name, current_block_num, head, available }; }
-    /// e.g. "1234 blocks and 56789 operations", with ", 1500 MB of staged chunks" for a consumer the stage bounds
+    /// e.g. "1234 blocks and 56789 operations", with ", 1500 MB of staged chunks" for a consumer of the stage
     std::string describe_lead() const;
     /// e.g. "1000 blocks or 20000 operations (effective 6000 blocks)": the maximum lead in force, with the blocks the
     /// operations allow, when counted, ", slack cap" when it is a slack cap, and ", at most 1700 MB of staged chunks"
-    /// for a consumer the stage bounds
+    /// for a consumer of the stage, which does not bound the lead
     std::string describe_max_lead() const;
     /// e.g. "block 5000, the last it may be given", or "block 4000, where the fastest paced context hivemind is"
     std::string describe_reference() const;
