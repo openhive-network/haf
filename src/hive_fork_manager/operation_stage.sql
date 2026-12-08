@@ -153,13 +153,12 @@ BEGIN
 END;
 $BODY$;
 
--- The lead massive sync pacing bounds each consumer of the stage by, so that a consumer it holds within it is never
--- ignored for its need (hive.operation_stage_consumers): lead_bytes is what the consumer needs beyond the consumer that
--- needs least, and max_lead_bytes what _cap_bytes holds beyond that one less _margin_blocks' worth of
--- hive.operation_stage_chunk_estimate(), the margin under which an ignored consumer is retained again. A consumer
--- within its max lead thus needs at least the margin less than the cap, which also absorbs the blocks HAF dumps after
--- a pause begins. max_lead_bytes is NULL when the cap holds nothing beyond the consumer that needs least and the
--- margin: no lead fits it, and pacing does not bound the consumers by the stage.
+-- The staged chunks massive sync pacing logs with the lead of each consumer of the stage; they do not bound its lead.
+-- lead_bytes is what the consumer needs (hive.operation_stage_consumers) beyond the consumer that needs least, and
+-- max_lead_bytes what _cap_bytes holds beyond that one less _margin_blocks' worth of
+-- hive.operation_stage_chunk_estimate(), the margin under which an ignored consumer is retained again: a consumer
+-- within max_lead_bytes is retained even after the stage ignored it. max_lead_bytes is NULL when the cap holds nothing
+-- beyond the consumer that needs least and the margin: no lead fits it.
 CREATE OR REPLACE FUNCTION hive.operation_stage_leads( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _margin_blocks INTEGER )
     RETURNS TABLE( name TEXT, lead_bytes BIGINT, max_lead_bytes BIGINT )
     LANGUAGE sql
