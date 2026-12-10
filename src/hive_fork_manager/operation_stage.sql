@@ -6,8 +6,9 @@
 --
 -- A consumer is a context that called hive.app_attach_staged_operations and is not in its live stage, attached or
 -- detached (applications run their massive sync detached). A chunk lives until every consumer has passed it, as long
--- as the chunks a consumer still needs fit the stager's byte cap; a consumer that needs more is ignored until it
--- catches up. Without consumers the stager loads nothing and drops every chunk.
+-- as the chunks a consumer still needs fit the stager's byte cap; a consumer that needs more is ignored: the stager loads
+-- nothing for it until it reaches the slowest consumer the stage keeps, and keeps the chunks it still needs only while
+-- they fit the cap, dropping the lowest first. Without consumers the stager loads nothing and drops every chunk.
 --
 -- Chunk k holds blocks k * 10000 + 1 .. ( k + 1 ) * 10000, the ranges of applications that sync in 10,000-block
 -- batches from block 1, and only blocks at or below HAF's consistent block.
@@ -114,12 +115,15 @@ $BODY$;
 -- The consumers of the stage, the slowest first. needed_bytes is the size of the chunks a consumer still needs, from
 -- the one holding its next block to the stage's front (hive.operation_stage_front); a chunk not staged yet counts as
 -- hive.operation_stage_chunk_estimate(). A consumer that needs
--- more than _cap_bytes is not retained: the stage ignores it until it catches up.
--- _ignored names the consumers the caller ignores already. With hysteresis, so that a consumer whose need hovers at the
--- cap is not retained and ignored by turns, one of them is retained again only once it needs _margin_blocks' worth of
--- average chunks less than _cap_bytes, or no more than the consumer that needs least (it cannot need less). The others
--- are retained while they need no more than _cap_bytes, so what a retained consumer needs always fits the cap.
-CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}', _margin_blocks INTEGER = 0 )
+-- more than _cap_bytes is not retained: the stage ignores it.
+-- _ignored names the consumers the caller ignores already. The others are retained while they need no more than
+-- _cap_bytes, so what a retained consumer needs always fits the cap. An ignored one is retained again only once it also
+-- needs its next block from the chunk of the slowest of those others the stage retains, or with none of them from the
+-- chunk of the fastest consumer: retaining it then lowers the stager's floor by no chunk, so it never loads a chunk
+-- again. Until then hive.operation_stage_release keeps the chunks it still needs while they fit the cap, so it reads
+-- them as a retained consumer would, and a consumer whose need moves around the cap, as massive sync pacing lets it
+-- trail by its whole maximum lead, is not retained and ignored by turns.
+CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}' )
     RETURNS TABLE( name TEXT, current_block_num INTEGER, needed_bytes BIGINT, retained BOOLEAN )
     LANGUAGE plpgsql
     STABLE
@@ -135,18 +139,20 @@ BEGIN
 
     RETURN QUERY
     SELECT w.name, w.current_block_num, w.needed
-        , w.needed <= _cap_bytes AND (
-               NOT w.name = ANY( COALESCE( _ignored, '{}' ) )
-            OR w.needed + __chunk_bytes * GREATEST( _margin_blocks, 0 ) / 10000 <= _cap_bytes
-            OR w.needed <= w.least_needed
-        )
+        , w.needed <= _cap_bytes AND ( NOT w.was_ignored OR w.first_needed >= COALESCE( w.kept_from, w.fastest_from ) )
     FROM (
-        SELECT c.name, c.current_block_num, n.needed, MIN( n.needed ) OVER () AS least_needed
-        FROM hive.operation_stage_consumer_contexts() c
-        CROSS JOIN LATERAL (
-            SELECT COALESCE( SUM( COALESCE( sc.bytes, __chunk_bytes ) ), 0 )::BIGINT AS needed
-            FROM generate_series( hive.operation_stage_chunk_of( c.current_block_num + 1 ), __front, 10000 ) k
-            LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
+        SELECT n.*
+            , MIN( n.first_needed ) FILTER ( WHERE NOT n.was_ignored AND n.needed <= _cap_bytes ) OVER () AS kept_from
+            , MAX( n.first_needed ) OVER () AS fastest_from
+        FROM (
+            SELECT c.name, c.current_block_num, c.name = ANY( COALESCE( _ignored, '{}' ) ) AS was_ignored
+                , hive.operation_stage_chunk_of( c.current_block_num + 1 ) AS first_needed, cn.needed
+            FROM hive.operation_stage_consumer_contexts() c
+            CROSS JOIN LATERAL (
+                SELECT COALESCE( SUM( COALESCE( sc.bytes, __chunk_bytes ) ), 0 )::BIGINT AS needed
+                FROM generate_series( hive.operation_stage_chunk_of( c.current_block_num + 1 ), __front, 10000 ) k
+                LEFT JOIN hafd.operation_stage_chunks sc ON sc.first_block = k
+            ) cn
         ) n
     ) w
     ORDER BY w.current_block_num, w.name;
@@ -155,11 +161,10 @@ $BODY$;
 
 -- The staged chunks massive sync pacing logs with the lead of each consumer of the stage; they do not bound its lead.
 -- lead_bytes is what the consumer needs (hive.operation_stage_consumers) beyond the consumer that needs least, and
--- max_lead_bytes what _cap_bytes holds beyond that one less _margin_blocks' worth of
--- hive.operation_stage_chunk_estimate(), the margin under which an ignored consumer is retained again: a consumer
--- within max_lead_bytes is retained even after the stage ignored it. max_lead_bytes is NULL when the cap holds nothing
--- beyond the consumer that needs least and the margin: no lead fits it.
-CREATE OR REPLACE FUNCTION hive.operation_stage_leads( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _margin_blocks INTEGER )
+-- max_lead_bytes what _cap_bytes holds beyond that one: no chunk a consumer within max_lead_bytes still needs is dropped
+-- for room, even while the stage ignores it (hive.operation_stage_release). max_lead_bytes is NULL when the cap holds
+-- nothing beyond the consumer that needs least: no lead fits it.
+CREATE OR REPLACE FUNCTION hive.operation_stage_leads( _cap_bytes BIGINT, _lookahead_blocks INTEGER )
     RETURNS TABLE( name TEXT, lead_bytes BIGINT, max_lead_bytes BIGINT )
     LANGUAGE sql
     STABLE
@@ -167,17 +172,15 @@ AS
 $BODY$
     SELECT c.name
         , c.needed_bytes - MIN( c.needed_bytes ) OVER ()
-        , NULLIF( GREATEST(
-              _cap_bytes - hive.operation_stage_chunk_estimate() * GREATEST( _margin_blocks, 0 ) / 10000 - MIN( c.needed_bytes ) OVER ()
-            , 0 ), 0 )
+        , NULLIF( GREATEST( _cap_bytes - MIN( c.needed_bytes ) OVER (), 0 ), 0 )
     FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ) c
     ORDER BY c.current_block_num, c.name
 $BODY$;
 
 -- The first block of the chunk hived's stager loads next, or NULL when there is none to load: the lowest chunk not
 -- staged yet from the one holding the next block of the slowest retained consumer up to the stage's front, while the
--- staged chunks take less than _cap_bytes. _ignored and _margin_blocks as for hive.operation_stage_consumers.
-CREATE OR REPLACE FUNCTION hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}', _margin_blocks INTEGER = 0 )
+-- staged chunks take less than _cap_bytes. _ignored as for hive.operation_stage_consumers.
+CREATE OR REPLACE FUNCTION hive.operation_stage_next_chunk( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}' )
     RETURNS INTEGER
     LANGUAGE plpgsql
     STABLE
@@ -192,7 +195,7 @@ BEGIN
     END IF;
 
     SELECT MIN( c.current_block_num ) INTO __floor
-    FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks, _ignored, _margin_blocks ) c
+    FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks, _ignored ) c
     WHERE c.retained;
     IF __floor IS NULL THEN
         RETURN NULL;
@@ -344,13 +347,15 @@ BEGIN
 END;
 $BODY$;
 
--- Drops the chunks that no retained consumer (hive.operation_stage_consumers) still needs: those every one of them has
--- passed, all of them when there is none or with _all, and chunk tables the registry does not list (left by a load
--- that failed before its commit, or emptied with the registry by a crash). A DROP waits at most _lock_timeout for the
--- locks of the chunk's readers; a chunk it cannot lock is kept for a later call. Returns each chunk it tried to drop,
--- and whether it dropped it. A dropped chunk drops the temporary views of hive.app_attach_staged_operations over it.
--- _ignored and _margin_blocks as for hive.operation_stage_consumers.
-CREATE OR REPLACE FUNCTION hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN = FALSE, _ignored TEXT[] = '{}', _margin_blocks INTEGER = 0 )
+-- Drops the chunks that no retained consumer (hive.operation_stage_consumers) still needs and no ignored one keeps:
+-- every chunk when there is no retained consumer or with _all; else those every consumer has passed, and of those every
+-- retained one has passed but an ignored one still needs, the lowest ones that do not fit what _cap_bytes holds beyond
+-- the slowest retained consumer's need, so that what the retained consumers need can still be loaded within the cap;
+-- and chunk tables the registry does not list (left by a load that failed before its commit, or emptied with the
+-- registry by a crash). A DROP waits at most _lock_timeout for the locks of the chunk's readers; a chunk it cannot lock
+-- is kept for a later call. Returns each chunk it tried to drop, and whether it dropped it. A dropped chunk drops the
+-- temporary views of hive.app_attach_staged_operations over it. _ignored as for hive.operation_stage_consumers.
+CREATE OR REPLACE FUNCTION hive.operation_stage_release( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _lock_timeout INTERVAL, _all BOOLEAN = FALSE, _ignored TEXT[] = '{}' )
     RETURNS TABLE( chunk_table TEXT, dropped BOOLEAN )
     LANGUAGE plpgsql
     VOLATILE
@@ -358,20 +363,28 @@ AS
 $BODY$
 DECLARE
     __floor INTEGER;
+    __lowest INTEGER;
+    __room BIGINT;
     __lock_timeout TEXT := current_setting( 'lock_timeout' );
     __chunk RECORD;
 BEGIN
     IF NOT _all THEN
-        SELECT MIN( c.current_block_num ) INTO __floor
-        FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks, _ignored, _margin_blocks ) c
-        WHERE c.retained;
+        SELECT MIN( c.current_block_num ) FILTER ( WHERE c.retained ), MIN( c.current_block_num )
+            , _cap_bytes - MAX( c.needed_bytes ) FILTER ( WHERE c.retained )
+        INTO __floor, __lowest, __room
+        FROM hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks, _ignored ) c;
     END IF;
 
     PERFORM set_config( 'lock_timeout', GREATEST( EXTRACT( EPOCH FROM _lock_timeout ) * 1000, 1 )::BIGINT::TEXT, TRUE );
     FOR __chunk IN
-        SELECT sc.chunk_table AS name, sc.first_block
-        FROM hafd.operation_stage_chunks sc
-        WHERE __floor IS NULL OR sc.last_block <= __floor
+        SELECT b.chunk_table AS name, b.first_block
+        FROM (
+            SELECT sc.chunk_table, sc.first_block, sc.last_block
+                , SUM( sc.bytes ) OVER ( ORDER BY sc.first_block DESC ) AS bytes_down_from_floor
+            FROM hafd.operation_stage_chunks sc
+            WHERE __floor IS NULL OR sc.last_block <= __floor
+        ) b
+        WHERE __floor IS NULL OR b.last_block <= __lowest OR b.bytes_down_from_floor > __room
         UNION ALL
         SELECT format( 'hafd.%I', c.relname ), NULL
         FROM pg_class c

@@ -202,10 +202,10 @@ CREATE OR REPLACE PROCEDURE test_hived_test_then()
 AS
 $BODY$
 BEGIN
-    ASSERT has_function_privilege( 'hive.operation_stage_next_chunk(bigint,integer,text[],integer)', 'EXECUTE' )
+    ASSERT has_function_privilege( 'hive.operation_stage_next_chunk(bigint,integer,text[])', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_create_chunk(integer)', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_register_chunk(integer,bigint)', 'EXECUTE' )
-       AND has_function_privilege( 'hive.operation_stage_release(bigint,integer,interval,boolean,text[],integer)', 'EXECUTE' )
+       AND has_function_privilege( 'hive.operation_stage_release(bigint,integer,interval,boolean,text[])', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_take_coverage()', 'EXECUTE' )
        AND has_function_privilege( 'hive.operation_stage_hold_key()', 'EXECUTE' )
         , 'hived may not run its stager';
@@ -252,7 +252,7 @@ BEGIN
     ASSERT ( SELECT operation_stage_consumer FROM hafd.contexts WHERE name = 'alice_ctx' ), 'An application''s attach did not make its context a consumer';
     ASSERT NOT has_function_privilege( 'hive.operation_stage_create_chunk(integer)', 'EXECUTE' )
        AND NOT has_function_privilege( 'hive.operation_stage_register_chunk(integer,bigint)', 'EXECUTE' )
-       AND NOT has_function_privilege( 'hive.operation_stage_release(bigint,integer,interval,boolean,text[],integer)', 'EXECUTE' )
+       AND NOT has_function_privilege( 'hive.operation_stage_release(bigint,integer,interval,boolean,text[])', 'EXECUTE' )
         , 'An application may load or drop chunks';
     ASSERT NOT has_function_privilege( 'hive.operation_stage_take_coverage()', 'EXECUTE' )
        AND NOT has_table_privilege( 'hafd.operation_stage_attaches', 'DELETE' )

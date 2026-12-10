@@ -60,10 +60,6 @@ public:
   static constexpr int64_t CAP_PERCENT = 3;
   // the stage covers the chunks up to this many blocks past the fastest consumer's
   static constexpr int32_t LOOKAHEAD_BLOCKS = 20'000;
-  // hysteresis: an ignored consumer is retained again only once it needs this many blocks' worth of chunks less than
-  // the cap, or no more than the consumer that needs least; more than massive sync pacing's band of a 100,000-block
-  // max lead (25,000 blocks), so a consumer paced within it is not retained and ignored by turns
-  static constexpr int32_t RETAIN_MARGIN_BLOCKS = 30'000;
   static constexpr std::chrono::milliseconds DROP_LOCK_TIMEOUT{ 1'000 };
   static constexpr std::chrono::seconds STEP_INTERVAL{ 2 };
   // HAF's consistent block not moving for this long (a replay stopped at its last block, a long pacing pause) ends the

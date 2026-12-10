@@ -202,8 +202,8 @@ bool massive_sync_pacing::read_lags( std::vector< context_lag >& lags )
     {
       if ( _stage_cap_bytes == 0 )
         _stage_cap_bytes = operation_stage::cap_bytes( _settings.stage, tx );
-      for ( const auto& row : tx.exec_params( "SELECT name, lead_bytes, max_lead_bytes FROM hive.operation_stage_leads( $1, $2, $3 )"
-          , _stage_cap_bytes, operation_stage::LOOKAHEAD_BLOCKS, operation_stage::RETAIN_MARGIN_BLOCKS ) )
+      for ( const auto& row : tx.exec_params( "SELECT name, lead_bytes, max_lead_bytes FROM hive.operation_stage_leads( $1, $2 )"
+          , _stage_cap_bytes, operation_stage::LOOKAHEAD_BLOCKS ) )
       {
         const auto lag = std::find_if( lags.begin(), lags.end(), [&row]( const context_lag& l ) { return l.name == row[ "name" ].as< std::string >(); } );
         if ( lag == lags.end() || row[ "max_lead_bytes" ].is_null() )

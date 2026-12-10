@@ -1211,19 +1211,21 @@ and are processing blocks, each with its `current_block_num`, `max_lead_blocks` 
 #### hive.operation_stage_consumers( _cap_bytes, _lookahead_blocks ), hive.operation_stage_next_chunk( ... ), hive.operation_stage_create_chunk( _first_block ), hive.operation_stage_register_chunk( _first_block, _row_count ), hive.operation_stage_release( ... )
 `hived`'s stager of the shared operation stage (see `hive.app_attach_staged_operations`). `hive.operation_stage_consumers` lists
 the consumers, the slowest first, with the bytes of the chunks each still needs and whether that fits the cap (`retained`);
-a consumer named in `_ignored` (the ones `hived` ignores already) is retained again only once it needs `_margin_blocks`' worth of
-chunks less than the cap, or no more than the consumer that needs least, so that one whose need hovers at the cap is not retained
-and ignored by turns. `hive.operation_stage_next_chunk` and `hive.operation_stage_release` take the same `_ignored` and `_margin_blocks`.
+a consumer named in `_ignored` (the ones `hived` ignores already) is retained again only once it also reads from the chunk of the
+slowest other consumer retained, or with none from the fastest consumer's chunk, so that retaining it again never lowers the chunk `hived`
+loads from, and one whose need moves around the cap is not retained and ignored by turns. `hive.operation_stage_next_chunk`
+and `hive.operation_stage_release` take the same `_ignored`.
 `hive.operation_stage_next_chunk` names the chunk to load next; `hive.operation_stage_create_chunk` creates it and returns the
 query of its rows, which `hived` streams by `COPY ... FREEZE` before `hive.operation_stage_register_chunk` and the commit;
-`hive.operation_stage_release` drops the chunks no retained consumer needs, each with a lock timeout. Applications cannot call
+`hive.operation_stage_release` drops, each with a lock timeout, the chunks no retained consumer needs, except that it keeps those an
+ignored consumer still needs while they fit what the cap holds beyond the slowest retained consumer's need, dropping the lowest first. Applications cannot call
 the last four.
 
-#### hive.operation_stage_leads( _cap_bytes, _lookahead_blocks, _margin_blocks ), hive.operation_stage_chunk_estimate()
+#### hive.operation_stage_leads( _cap_bytes, _lookahead_blocks ), hive.operation_stage_chunk_estimate()
 The staged chunks `hived`'s massive sync pacing logs with each stage consumer's lead; they do not bound the lead, so a consumer
 paced at its registered maximum lead may need more than the cap and be ignored. `lead_bytes` is what the consumer needs
 (`hive.operation_stage_consumers`) beyond the consumer that needs least, and `max_lead_bytes` what `_cap_bytes` holds beyond
-that one less `_margin_blocks`' worth of chunks, the margin under which an ignored consumer is retained again; `NULL` when the cap holds nothing beyond the two, so no lead fits. A chunk not staged yet counts as
+that one, within which no chunk a consumer still needs is dropped for room, even while it is ignored; `NULL` when the cap holds nothing beyond it, so no lead fits. A chunk not staged yet counts as
 `hive.operation_stage_chunk_estimate()`: the average staged chunk, or before any is staged `hafd.operations`' average 10,000 blocks.
 
 #### hive.operation_stage_hold_key(), hive.operation_stage_hold( _current_block_num ), hive.operation_stage_take_coverage()
