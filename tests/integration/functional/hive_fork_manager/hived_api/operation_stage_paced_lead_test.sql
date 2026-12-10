@@ -42,6 +42,7 @@ BEGIN
         , slow_max_lead BIGINT[]
         , retained_when_ignored BOOLEAN[]
         , retained_when_not_ignored BOOLEAN[]
+        , retained_caught_up BOOLEAN
         , small_cap_max_lead BIGINT
     );
 END;
@@ -64,14 +65,14 @@ BEGIN
     INSERT INTO public.lead_observations( chunk_bytes, positions, paced_lead, paced_max_lead, slow_lead, slow_max_lead, retained_when_ignored, retained_when_not_ignored )
     VALUES ( __chunk, __positions, '{}', '{}', '{}', '{}', '{}', '{}' );
 
-    -- a cap of 6 chunks and a margin of 2: the cap holds 3 chunks beyond fast_ctx's one and the margin
+    -- a cap of 6 chunks holds 5 chunks beyond fast_ctx's one
     UPDATE public.lead_observations SET
-          listed = ( SELECT array_agg( l.name ORDER BY l.name ) FROM hive.operation_stage_leads( 6 * __chunk, 10000, 20000 ) l )
-        , fast_lead = ( SELECT l.lead_bytes FROM hive.operation_stage_leads( 6 * __chunk, 10000, 20000 ) l WHERE l.name = 'fast_ctx' );
+          listed = ( SELECT array_agg( l.name ORDER BY l.name ) FROM hive.operation_stage_leads( 6 * __chunk, 10000 ) l )
+        , fast_lead = ( SELECT l.lead_bytes FROM hive.operation_stage_leads( 6 * __chunk, 10000 ) l WHERE l.name = 'fast_ctx' );
 
     FOREACH __position IN ARRAY __positions LOOP
         UPDATE hafd.contexts SET current_block_num = __position WHERE name = 'slow_ctx';
-        SELECT l.lead_bytes, l.max_lead_bytes INTO __lead FROM hive.operation_stage_leads( 6 * __chunk, 10000, 20000 ) l WHERE l.name = 'slow_ctx';
+        SELECT l.lead_bytes, l.max_lead_bytes INTO __lead FROM hive.operation_stage_leads( 6 * __chunk, 10000 ) l WHERE l.name = 'slow_ctx';
         -- what pacing reads for slow_ctx, its only paced context: the lead is measured against the last block it may be
         -- given, in head and spread mode alike
         SELECT m.available_block - m.current_block_num AS lead, m.max_lead_blocks INTO __paced FROM hive.massive_sync_contexts() m WHERE m.name = 'slow_ctx';
@@ -81,14 +82,19 @@ BEGIN
             , slow_lead = slow_lead || __lead.lead_bytes
             , slow_max_lead = slow_max_lead || __lead.max_lead_bytes
             , retained_when_ignored = retained_when_ignored
-                || ( SELECT c.retained FROM hive.operation_stage_consumers( 6 * __chunk, 10000, ARRAY[ 'slow_ctx' ], 20000 ) c WHERE c.name = 'slow_ctx' )
+                || ( SELECT c.retained FROM hive.operation_stage_consumers( 6 * __chunk, 10000, ARRAY[ 'slow_ctx' ] ) c WHERE c.name = 'slow_ctx' )
             , retained_when_not_ignored = retained_when_not_ignored
-                || ( SELECT c.retained FROM hive.operation_stage_consumers( 6 * __chunk, 10000, '{}', 20000 ) c WHERE c.name = 'slow_ctx' );
+                || ( SELECT c.retained FROM hive.operation_stage_consumers( 6 * __chunk, 10000, '{}' ) c WHERE c.name = 'slow_ctx' );
     END LOOP;
 
-    -- a cap of 3 chunks holds nothing beyond fast_ctx's chunk and the margin
+    UPDATE hafd.contexts SET current_block_num = 125000 WHERE name = 'slow_ctx';
+    UPDATE public.lead_observations SET retained_caught_up = (
+        SELECT c.retained FROM hive.operation_stage_consumers( 6 * __chunk, 10000, ARRAY[ 'slow_ctx' ] ) c WHERE c.name = 'slow_ctx'
+    );
+
+    -- a cap of 1 chunk holds nothing beyond fast_ctx's chunk
     UPDATE public.lead_observations SET small_cap_max_lead = (
-        SELECT l.max_lead_bytes FROM hive.operation_stage_leads( 3 * __chunk, 10000, 20000 ) l WHERE l.name = 'slow_ctx'
+        SELECT l.max_lead_bytes FROM hive.operation_stage_leads( __chunk, 10000 ) l WHERE l.name = 'slow_ctx'
     );
 END;
 $BODY$
@@ -111,7 +117,7 @@ BEGIN
     -- slow_ctx at 110000 .. 10000 needs 2 .. 12 chunks, 1 .. 11 beyond fast_ctx
     ASSERT __o.slow_lead = ( SELECT array_agg( n * __o.chunk_bytes ORDER BY n ) FROM generate_series( 1, 11 ) n )
         , format( 'slow_ctx led by %s bytes, chunks of %s', __o.slow_lead, __o.chunk_bytes );
-    ASSERT __o.slow_max_lead = array_fill( 3 * __o.chunk_bytes, ARRAY[ 11 ] )
+    ASSERT __o.slow_max_lead = array_fill( 5 * __o.chunk_bytes, ARRAY[ 11 ] )
         , format( 'The cap holds %s bytes for slow_ctx, chunks of %s', __o.slow_max_lead, __o.chunk_bytes );
 
     -- pacing reads slow_ctx's declared max lead at every position, however far past the cap its chunks are
@@ -127,20 +133,18 @@ BEGIN
     -- so HAF pauses for slow_ctx only past its declared 100,000 blocks, at 20000 and 10000
     ASSERT __pauses = ARRAY[ FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, TRUE, TRUE ]
         , format( 'At blocks %s HAF paused for slow_ctx: %s', __o.positions, __pauses );
-    -- and not at 80000 .. 30000, where slow_ctx's chunks are past what the cap holds for it, the bound pacing must not take
-    ASSERT ( SELECT bool_and( __o.slow_lead[ i ] > __o.slow_max_lead[ i ] AND NOT __pauses[ i ] ) FROM generate_series( 4, 9 ) i )
+    -- and not at 60000 .. 30000, where slow_ctx's chunks are past what the cap holds for it, the bound pacing must not take
+    ASSERT ( SELECT bool_and( __o.slow_lead[ i ] > __o.slow_max_lead[ i ] AND NOT __pauses[ i ] ) FROM generate_series( 6, 9 ) i )
         , 'HAF paused for slow_ctx within its declared max lead, where only the cap was exceeded';
 
     -- from block 60000 slow_ctx needs more than the cap, so the stage ignores it and it reads hafd.operations itself
     ASSERT __o.retained_when_not_ignored = ARRAY[ TRUE, TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE ]
         , format( 'Not ignored before, slow_ctx was retained %s', __o.retained_when_not_ignored );
-    -- within what the cap holds for it, the stage retains slow_ctx even after ignoring it
-    FOR __i IN 1 .. array_length( __o.positions, 1 ) LOOP
-        IF __o.slow_lead[ __i ] <= __o.slow_max_lead[ __i ] THEN
-            ASSERT __o.retained_when_ignored[ __i ]
-                , format( 'At block %s, within what the cap holds for it, slow_ctx ignored before was not retained', __o.positions[ __i ] );
-        END IF;
-    END LOOP;
+    -- once ignored, slow_ctx is retained again only at fast_ctx's chunk, not as soon as it fits the cap: until then the
+    -- stage keeps the chunks it still needs within the cap (operation_stage_hysteresis_test)
+    ASSERT __o.retained_when_ignored = array_fill( FALSE, ARRAY[ 11 ] )
+        , format( 'Ignored before, slow_ctx behind fast_ctx''s chunk was retained %s', __o.retained_when_ignored );
+    ASSERT __o.retained_caught_up, 'Ignored before, slow_ctx at fast_ctx''s chunk was not retained';
 
     ASSERT __o.small_cap_max_lead IS NULL, format( 'A cap that holds no lead held %s bytes for slow_ctx', __o.small_cap_max_lead );
 END;

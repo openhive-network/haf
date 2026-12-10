@@ -55,10 +55,10 @@ namespace hive { namespace plugins { namespace sql_serializer {
  * by slack_factor times its maximum lead. The density allowance applies in every mode, to the lead in force.
  *
  * The operation stage's byte cap does not bound the lead: for a context that consumes the stage (with stage enabled),
- * the chunks it needs beyond the consumer that needs least and what the cap holds beyond that one less the stage's
- * retain margin (hive.operation_stage_leads) are only logged with its lead. A consumer that trails by more than the
- * cap holds is ignored by the stage and reads hafd.operations itself, which costs less than holding HAF at a lead of
- * a few chunks where chunks are large.
+ * the chunks it needs beyond the consumer that needs least and what the cap holds beyond that one
+ * (hive.operation_stage_leads) are only logged with its lead. A consumer that trails by more than the cap holds is
+ * ignored by the stage and reads hafd.operations itself for the chunks the stage drops for room, which costs less than
+ * holding HAF at a lead of a few chunks where chunks are large.
  *
  * A context is not paced while it processes no blocks (hive.massive_sync_contexts().processing_blocks): while it is
  * finalizing, or in a massive stage after its first, which starts near the head, where applications restore their

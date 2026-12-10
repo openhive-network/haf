@@ -190,8 +190,8 @@ void operation_stage::step()
   {
     pqxx::nontransaction tx( *_conn );
     for ( const auto& row : tx.exec_params(
-        "SELECT name, retained FROM hive.operation_stage_consumers( $1, $2, " + ignored_array( tx ) + ", $3 )"
-        , _cap_bytes, LOOKAHEAD_BLOCKS, RETAIN_MARGIN_BLOCKS ) )
+        "SELECT name, retained FROM hive.operation_stage_consumers( $1, $2, " + ignored_array( tx ) + " )"
+        , _cap_bytes, LOOKAHEAD_BLOCKS ) )
     {
       ++consumers;
       if ( !row[ "retained" ].as< bool >() )
@@ -205,8 +205,8 @@ void operation_stage::step()
     ilog( "The operation stage starts: ${n} contexts consume it; it stages up to ${mb} MB of chunks, up to ${l} blocks past the fastest",
       ( "n", consumers )( "mb", _cap_bytes / MB )( "l", LOOKAHEAD_BLOCKS ) );
   if ( consumers > 0 && ignored != _ignored )
-    ilog( "The operation stage ignores ${i} of its ${n} consumers: each needs more than its ${mb} MB, until it needs ${m} blocks' worth of chunks less or catches up: ${c}",
-      ( "i", ignored.size() )( "n", consumers )( "mb", _cap_bytes / MB )( "m", RETAIN_MARGIN_BLOCKS )( "c", joined( ignored ) ) );
+    ilog( "The operation stage ignores ${i} of its ${n} consumers, which needed more than its ${mb} MB: it loads no chunk for one until it reaches the chunk of the slowest consumer the stage keeps, and keeps the chunks it still needs while they fit: ${c}",
+      ( "i", ignored.size() )( "n", consumers )( "mb", _cap_bytes / MB )( "c", joined( ignored ) ) );
   _ignored = std::move( ignored );
 
   update_hold( consumers > 0 );
@@ -234,8 +234,8 @@ void operation_stage::step()
     {
       pqxx::nontransaction tx( *_conn );
       const pqxx::result next = tx.exec_params(
-        "SELECT hive.operation_stage_next_chunk( $1, $2, " + ignored_array( tx ) + ", $3 ) AS first_block"
-        , _cap_bytes, LOOKAHEAD_BLOCKS, RETAIN_MARGIN_BLOCKS );
+        "SELECT hive.operation_stage_next_chunk( $1, $2, " + ignored_array( tx ) + " ) AS first_block"
+        , _cap_bytes, LOOKAHEAD_BLOCKS );
       if ( next[ 0 ][ "first_block" ].is_null() )
         return;
       first_block = next[ 0 ][ "first_block" ].as< int32_t >();
@@ -325,8 +325,8 @@ bool operation_stage::release()
     pqxx::nontransaction tx( *_conn );
     const std::string lock_timeout = std::to_string( DROP_LOCK_TIMEOUT.count() ) + " ms";
     for ( const auto& row : tx.exec_params(
-        "SELECT chunk_table, dropped FROM hive.operation_stage_release( $1, $2, $3::INTERVAL, FALSE, " + ignored_array( tx ) + ", $4 )"
-        , _cap_bytes, LOOKAHEAD_BLOCKS, lock_timeout, RETAIN_MARGIN_BLOCKS ) )
+        "SELECT chunk_table, dropped FROM hive.operation_stage_release( $1, $2, $3::INTERVAL, FALSE, " + ignored_array( tx ) + " )"
+        , _cap_bytes, LOOKAHEAD_BLOCKS, lock_timeout ) )
       ( row[ "dropped" ].as< bool >() ? dropped : kept ).push_back( row[ "chunk_table" ].as< std::string >() );
   }
 
