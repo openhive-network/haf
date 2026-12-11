@@ -117,12 +117,15 @@ $BODY$;
 -- hive.operation_stage_chunk_estimate(). A consumer that needs
 -- more than _cap_bytes is not retained: the stage ignores it.
 -- _ignored names the consumers the caller ignores already. The others are retained while they need no more than
--- _cap_bytes, so what a retained consumer needs always fits the cap. An ignored one is retained again only once it also
--- needs its next block from the chunk of the slowest of those others the stage retains, or with none of them from the
--- chunk of the fastest consumer: retaining it then lowers the stager's floor by no chunk, so it never loads a chunk
--- again. Until then hive.operation_stage_release keeps the chunks it still needs while they fit the cap, so it reads
--- them as a retained consumer would, and a consumer whose need moves around the cap, as massive sync pacing lets it
--- trail by its whole maximum lead, is not retained and ignored by turns.
+-- _cap_bytes, so what a retained consumer needs always fits the cap. An ignored one is retained again only once it needs
+-- no more than _cap_bytes less one chunk (hive.operation_stage_chunk_estimate()) and also needs its next block from the
+-- chunk of the slowest of those others the stage retains, or with none of them from the chunk of the fastest consumer:
+-- retaining it then lowers the stager's floor by no chunk, so it never loads a chunk again. One chunk is the step by
+-- which a need moves when the consumer or the front passes a chunk, so a consumer that trails about one cap behind the
+-- front, its need moving within one chunk of the cap, keeps its state instead of being ignored and retained by turns;
+-- a retained one is still ignored as soon as it needs more than the cap. Until it is retained again
+-- hive.operation_stage_release keeps the chunks it still needs while they fit the cap, so it reads them as a retained
+-- consumer would.
 CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}' )
     RETURNS TABLE( name TEXT, current_block_num INTEGER, needed_bytes BIGINT, retained BOOLEAN )
     LANGUAGE plpgsql
@@ -139,7 +142,9 @@ BEGIN
 
     RETURN QUERY
     SELECT w.name, w.current_block_num, w.needed
-        , w.needed <= _cap_bytes AND ( NOT w.was_ignored OR w.first_needed >= COALESCE( w.kept_from, w.fastest_from ) )
+        , w.needed <= _cap_bytes AND (
+              NOT w.was_ignored
+              OR ( w.needed <= _cap_bytes - __chunk_bytes AND w.first_needed >= COALESCE( w.kept_from, w.fastest_from ) ) )
     FROM (
         SELECT n.*
             , MIN( n.first_needed ) FILTER ( WHERE NOT n.was_ignored AND n.needed <= _cap_bytes ) OVER () AS kept_from
