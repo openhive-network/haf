@@ -201,7 +201,7 @@ save_table_schema() {
 
 verify_table_schema() {
   echo "Attempting to verify if existing table schema is correct..."
-  psql_do -a -d postgres -c "CREATE DATABASE $DB_NAME_AFTER_UPDATE WITH OWNER $DB_ADMIN;"
+  psql_do -a -d postgres -c "CREATE DATABASE \"$DB_NAME_AFTER_UPDATE\" WITH OWNER $DB_ADMIN;"
   psql_do -a -d "$DB_NAME_AFTER_UPDATE" -c 'CREATE EXTENSION hive_fork_manager CASCADE;'
   psql_do -d "$DB_NAME_AFTER_UPDATE" -q -t -A -f "$SCRIPTPATH/update.sql"
 
@@ -211,7 +211,7 @@ verify_table_schema() {
   if [ "$BEFORE_UPDATE" = "$AFTER_UPDATE" ]; then
     echo "The table schema is correct, verification completed."
     echo "Dropping temporary database"
-    psql_do -a -d postgres -c "DROP DATABASE IF EXISTS $DB_NAME_AFTER_UPDATE;"
+    psql_do -a -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME_AFTER_UPDATE\";"
   else
     save_table_schema
     echo "Table schema is inconsistent"
@@ -220,7 +220,7 @@ verify_table_schema() {
     echo "PROVIDERS"
     diff --suppress-common-lines before_update_providers.txt after_update_providers.txt || true
     echo "Dropping temporary database"
-    psql_do -a -d postgres -c "DROP DATABASE IF EXISTS $DB_NAME_AFTER_UPDATE;"
+    psql_do -a -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME_AFTER_UPDATE\";"
     find . -type f -name '*.txt' > /dev/null 2>&1
     exit 1
   fi
@@ -251,7 +251,11 @@ generate_final_update_script() {
   pushd "${POSTGRES_EXTENSION_DIR}"
 
   # Postgres extension update rules require to be done only in incremental way by pointing a script hive_fork_manager--<from>--<to>.sql
-  ln -svf "${POSTGRES_EXTENSION_DIR}/hive_fork_manager_update--$COMMIT_NEW_ID.sql" "hive_fork_manager--$COMMIT_PREV_ID--$COMMIT_NEW_ID.sql"
+  # Linked under a name of its own and renamed over the link, atomically: concurrent updates of other databases of
+  # this server create the same link, and `ln -f` of one fails when another's link appears between its unlink and symlink.
+  local update_link="hive_fork_manager--$COMMIT_PREV_ID--$COMMIT_NEW_ID.sql"
+  ln -sv "${POSTGRES_EXTENSION_DIR}/hive_fork_manager_update--$COMMIT_NEW_ID.sql" "$update_link.$$"
+  mv -fT "$update_link.$$" "$update_link"
 
   popd
   echo "Update file was created correctly"

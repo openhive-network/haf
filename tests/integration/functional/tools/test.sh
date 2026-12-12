@@ -8,6 +8,25 @@ script_to_execute_after_testfun="$5"
 
 . ./tools/common.sh
 
+# The update holds a lock on each object of the extension until it commits, so several tests updating at once (ctest
+# runs them in parallel) can exhaust the server's shared lock table. Updates hold this file shared; one that ran out
+# of the lock table runs again holding it exclusively, alone.
+update_lock_file=/tmp/hfm_functional_tests_update.lock
+
+update_extension() {
+  local log rc
+  log=$(mktemp)
+  ( flock -s 9 && sudo "${script_to_execute_after_testfun}" --haf-db-name="$DB_NAME" ) 9>>"$update_lock_file" 2>&1 | tee "$log"
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ] && grep -q "out of shared memory" "$log"; then
+    echo "The update ran out of the shared lock table, updating again alone..."
+    ( flock -x 9 && sudo "${script_to_execute_after_testfun}" --haf-db-name="$DB_NAME" ) 9>>"$update_lock_file"
+    rc=$?
+  fi
+  rm -f "$log"
+  return "$rc"
+}
+
 setup_test_database "$setup_scripts_dir_path" "$postgres_port" "$test_path" "$extension_path"
 
 trap on_exit EXIT;
@@ -71,7 +90,8 @@ for testfun in ${tests}; do
   if [ -n "${script_to_execute_after_testfun}" ]; then
     pg_call="-U haf_admin -p $postgres_port -d $DB_NAME -v ON_ERROR_STOP=on"
     psql ${pg_call} -c "UPDATE pg_extension SET extversion = '1.0' WHERE extname = 'hive_fork_manager';"
-    sudo "${script_to_execute_after_testfun}" --haf-db-name="$DB_NAME";
+    update_extension
+    evaluate_result $?
     # for testing hash functions we ned to add them after update which remove them
     psql ${pg_call} -f "${extension_path}/update.sql"
   fi

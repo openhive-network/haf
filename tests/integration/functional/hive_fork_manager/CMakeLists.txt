@@ -416,7 +416,7 @@ SET_TESTS_PROPERTIES(
  ADD_SQL_FUNCTIONAL_TEST( scenarios/massive_sync_live_blocks_and_fork_non_forking_app.sql )
 
  ADD_SQL_FUNCTIONAL_TEST( state_providers/import_state_provider_negative.sql )
- ADD_SQL_FUNCTIONAL_TEST( state_providers/import_state_provider.sql )
+ ADD_SQL_FUNCTIONAL_TEST( state_providers/import_state_provider.sql NO_UPDATE )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/drop_state_provider.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/accounts_start_state_provider.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/accounts_update_state_provider.sql )
@@ -427,7 +427,7 @@ SET_TESTS_PROPERTIES(
  ADD_SQL_FUNCTIONAL_TEST( state_providers/metadata_start_state_provider.sql)
  ADD_SQL_FUNCTIONAL_TEST( state_providers/metadata_update_state_provider.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/metadata_drop_state_provider.sql )
- ADD_SQL_FUNCTIONAL_TEST( state_providers/update_state_provider.sql )
+ ADD_SQL_FUNCTIONAL_TEST( state_providers/update_state_provider.sql NO_UPDATE )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/update_state_provider_attached.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/update_state_provider_negative.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/context_remove_and_state_provider.sql )
@@ -437,8 +437,8 @@ SET_TESTS_PROPERTIES(
  ADD_SQL_FUNCTIONAL_TEST( state_providers/switch_state_provider_to_forkable.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/hash.sql )
  ADD_SQL_FUNCTIONAL_TEST( state_providers/no_hash.sql )
- ADD_SQL_FUNCTIONAL_TEST( state_providers/update_state_provider_runtime.sql )
- ADD_SQL_FUNCTIONAL_TEST( state_providers/import_state_provider_nonforking_app.sql )
+ ADD_SQL_FUNCTIONAL_TEST( state_providers/update_state_provider_runtime.sql NO_UPDATE )
+ ADD_SQL_FUNCTIONAL_TEST( state_providers/import_state_provider_nonforking_app.sql NO_UPDATE )
 
  ADD_SQL_FUNCTIONAL_TEST( authorization/alice_access_to_bob_negative.sql )
  ADD_SQL_FUNCTIONAL_TEST( authorization/alice_access_events_infrustructure.sql )

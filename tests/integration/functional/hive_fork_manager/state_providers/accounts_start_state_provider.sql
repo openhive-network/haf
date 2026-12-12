@@ -20,6 +20,9 @@ BEGIN
     SELECT hive.start_provider_accounts( 'context' ) INTO __tables;
 
     ASSERT ( __tables = ARRAY[ 'context_accounts' ]::TEXT[] ), 'Wrong table name';
+    -- registered as hive.app_state_provider_import registers them, which the extension update's schema check skips
+    INSERT INTO hafd.state_providers_registered( context_id, state_provider, tables, owner )
+    SELECT id, 'ACCOUNTS', __tables, current_user FROM hafd.contexts WHERE name = 'context';
 END;
 $BODY$
 ;

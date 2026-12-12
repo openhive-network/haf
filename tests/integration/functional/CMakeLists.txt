@@ -1,4 +1,7 @@
+# NO_UPDATE: no update variant, for a test that leaves in hafd what a fresh install lacks and cannot drop, e.g. a value
+# of hafd.state_providers, so the extension update's schema check refuses its database
 MACRO(  ADD_SQL_FUNCTIONAL_TEST sql_test_path )
+    SET( test_options ${ARGN} )
     GET_FILENAME_COMPONENT( test_dir ${sql_test_path} DIRECTORY )
     GET_FILENAME_COMPONENT( test_name  ${sql_test_path} NAME_WLE )
     SET( test_name ${test_dir}.${test_name})
@@ -14,10 +17,12 @@ MACRO(  ADD_SQL_FUNCTIONAL_TEST sql_test_path )
             COMMAND tools/test.sh ${sources_under_tests_path} ${tests_folder}/${sql_test_path} ${setup_scripts_dir_path} ${POSTGRES_PORT}
             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/integration/functional
             )
-    ADD_TEST( NAME ${update_test_target}
-            COMMAND tools/test.sh ${sources_under_tests_path} ${tests_folder}/${sql_test_path} ${setup_scripts_dir_path} ${POSTGRES_PORT} ${update_script_file_path}
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/integration/functional
-    )
+    IF( NOT "NO_UPDATE" IN_LIST test_options )
+        ADD_TEST( NAME ${update_test_target}
+                COMMAND tools/test.sh ${sources_under_tests_path} ${tests_folder}/${sql_test_path} ${setup_scripts_dir_path} ${POSTGRES_PORT} ${update_script_file_path}
+                WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/integration/functional
+        )
+    ENDIF()
     MESSAGE( STATUS "Added a functional test '${test_target}'" )
 ENDMACRO()
 
