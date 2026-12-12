@@ -159,6 +159,9 @@ BEGIN
     UPDATE public.stage_observations SET reader_view_dropped = (
         SELECT d FROM dblink( 'reader', 'SELECT to_regclass( ''pg_temp.staged_operations_fast_ctx'' ) IS NULL' ) AS r( d BOOLEAN ) );
     PERFORM dblink_disconnect( 'reader' );
+
+    -- the consumers go live; hived releases what is left (test_hived_test_when)
+    UPDATE hafd.contexts SET loop.current_stage = hafd.live_stage() WHERE name IN ( 'fast_ctx', 'slow_ctx' );
 END;
 $BODY$
 ;
@@ -202,14 +205,14 @@ BEGIN
         , format( 'Once the reader committed, release reported %s', __o.release_after_reader );
     ASSERT __o.reader_view_dropped, 'The reader''s view of the dropped chunk is left';
 
-    -- the consumers go live; hived releases what is left
-    UPDATE hafd.contexts SET loop.current_stage = hafd.live_stage() WHERE name IN ( 'fast_ctx', 'slow_ctx' );
     ASSERT ( SELECT count(*) FROM hive.operation_stage_consumers( 1000000000000, 10000 ) ) = 0, 'A live context is still a consumer';
 END;
 $BODY$
 ;
 
-CREATE OR REPLACE PROCEDURE test_hived_test_then()
+-- before the extension's update, which the update variant of this test runs between its steps and which drops every
+-- chunk itself
+CREATE OR REPLACE PROCEDURE test_hived_test_when()
         LANGUAGE 'plpgsql'
 AS
 $BODY$

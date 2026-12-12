@@ -60,6 +60,7 @@ BEGIN
         , attached_truncated TEXT
         , coverage TEXT[]
         , coverage_taken_again BIGINT
+        , registry INTEGER[]
     );
 END;
 $BODY$
@@ -141,6 +142,7 @@ BEGIN
 
     UPDATE public.stage_observations SET coverage = ( SELECT array_agg( format( '%s:%s:%s', c.name, c.covered, c.fallback ) ) FROM hive.operation_stage_take_coverage() c );
     UPDATE public.stage_observations SET coverage_taken_again = ( SELECT count(*) FROM hive.operation_stage_take_coverage() );
+    UPDATE public.stage_observations SET registry = ( SELECT array_agg( first_block ORDER BY first_block ) FROM hafd.operation_stage_chunks );
 END;
 $BODY$
 ;
@@ -188,8 +190,7 @@ BEGIN
     ASSERT __o.coverage = ARRAY[ 'stage_ctx:2:5' ], format( 'The coverage taken is %s', __o.coverage );
     ASSERT __o.coverage_taken_again = 0, format( 'The coverage of %s contexts was taken twice', __o.coverage_taken_again );
 
-    ASSERT ( SELECT array_agg( first_block ORDER BY first_block ) FROM hafd.operation_stage_chunks ) = ARRAY[ 1, 10001 ]
-        , 'The registry does not list exactly the two loaded chunks';
+    ASSERT __o.registry = ARRAY[ 1, 10001 ], format( 'The registry lists the chunks %s, not exactly the two loaded ones', __o.registry );
     ASSERT hive.operation_stage_op_types() = ( SELECT array_agg( id ORDER BY id ) FROM hafd.operation_types )
        AND hive.operation_stage_op_types() = ARRAY[ 0, 60, 64, 70 ]::SMALLINT[]
         , format( 'The staged types are %s, not every type', hive.operation_stage_op_types() );
@@ -197,7 +198,9 @@ END;
 $BODY$
 ;
 
-CREATE OR REPLACE PROCEDURE test_hived_test_then()
+-- hived's and alice's steps read the chunks before the extension's update, which the update variant of this test runs
+-- between its steps and which drops every chunk itself
+CREATE OR REPLACE PROCEDURE test_hived_test_when()
         LANGUAGE 'plpgsql'
 AS
 $BODY$
@@ -238,7 +241,7 @@ END;
 $BODY$
 ;
 
-CREATE OR REPLACE PROCEDURE alice_test_then()
+CREATE OR REPLACE PROCEDURE alice_test_when()
         LANGUAGE 'plpgsql'
 AS
 $BODY$
