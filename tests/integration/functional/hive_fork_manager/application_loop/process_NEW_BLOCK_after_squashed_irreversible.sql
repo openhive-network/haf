@@ -48,6 +48,9 @@ DECLARE
     __blocks hive.blocks_range;
     __iterations INT := 0;
 BEGIN
+    -- the update variant re-creates hive.get_estimated_hive_head_block() after 'given',
+    -- which drops the mock
+    PERFORM test.install_mock_hive_get_estimated_hive_head_block();
     ASSERT ( SELECT current_block_num FROM hafd.contexts WHERE name='context' ) = 3, 'Context did not reach block 3';
     ASSERT ( SELECT irreversible_block FROM hafd.contexts WHERE name='context' ) < 3, 'Context irreversible block is not stale';
 

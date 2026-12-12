@@ -44,7 +44,9 @@ BEGIN
 
     CREATE SCHEMA A;
     PERFORM hive.app_create_context( _name =>  'context', _schema => 'a'  );
-    PERFORM hive.start_provider_accounts( 'context' );
+    -- registered as hive.app_state_provider_import registers them, which the extension update's schema check skips
+    INSERT INTO hafd.state_providers_registered( context_id, state_provider, tables, owner )
+    SELECT id, 'ACCOUNTS', hive.start_provider_accounts( 'context' ), current_user FROM hafd.contexts WHERE name = 'context';
     UPDATE hafd.contexts SET current_block_num = 6, irreversible_block = 6;
 
 END;

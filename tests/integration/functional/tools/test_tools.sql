@@ -279,10 +279,12 @@ $BODY$
 ;
 
 -- Gives hafd.account_operations the plain (not partitioned) layout of a database created before it was
--- partitioned, which its reorder copies back into: the partitioned table, renamed account_operations_partitioned,
--- is replaced by a plain one of its columns, under its name, which HAF's functions find it by. The views still read
--- the partitioned table. Called once the massive sync dropped the table's indexes and foreign keys, which are restored
--- on the plain table from their saved commands.
+-- partitioned, which its reorder copies back into: the partitioned table, renamed account_operations_partitioned
+-- and moved to the test schema, is replaced by a plain one of its columns, under its name, which HAF's functions find
+-- it by. The views still read the partitioned table. As in such a database, the plain table is the extension's and
+-- the hafd schema a new database's, which the extension update requires (its partitions stay in hafd, which the
+-- update's schema check skips). Called once the massive sync dropped the table's indexes and foreign keys, which
+-- are restored on the plain table from their saved commands.
 CREATE OR REPLACE FUNCTION test.make_account_operations_plain()
     RETURNS VOID
     LANGUAGE plpgsql
@@ -293,8 +295,12 @@ BEGIN
     ASSERT NOT EXISTS ( SELECT 1 FROM pg_index WHERE indrelid = 'hafd.account_operations'::regclass ),
         'test.make_account_operations_plain needs the indexes of hafd.account_operations dropped';
     ALTER TABLE hafd.account_operations RENAME TO account_operations_partitioned;
-    CREATE TABLE hafd.account_operations ( LIKE hafd.account_operations_partitioned );
+    ALTER TABLE hafd.account_operations_partitioned SET SCHEMA test;
+    CREATE TABLE hafd.account_operations ( LIKE test.account_operations_partitioned );
     ALTER TABLE hafd.account_operations OWNER TO hived_group;
+    GRANT SELECT ON hafd.account_operations TO hive_applications_group;
+    ALTER EXTENSION hive_fork_manager DROP TABLE test.account_operations_partitioned;
+    ALTER EXTENSION hive_fork_manager ADD TABLE hafd.account_operations;
 END;
 $BODY$
 ;
