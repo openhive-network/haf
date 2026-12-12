@@ -356,7 +356,10 @@ run_hafd_ddl() {
 # The work tables of a reorder of hafd.account_operations that hived's post-replay index restore left when
 # it stopped (hive.proc_restore_indexes), which are no part of the schema verify_table_schema checks. The
 # restore stages the table again on its next start; the table itself is intact, as the copy-back that
-# replaces its rows commits in one transaction. Kept while a restore runs, which holds its advisory lock.
+# replaces its rows commits in one transaction. Kept while a restore runs, which holds its advisory lock,
+# and once they record a reorder whose sorted rows are the table's already, copied back ('copied') or
+# attached as its partitions ('attached'): only the steps are left then, and without them the restore
+# would reorder the whole table again instead of going on with its indexes.
 drop_interrupted_account_operations_reorder() {
   run_hafd_ddl "
 DO \$\$
@@ -372,6 +375,13 @@ BEGIN
           AND classid::BIGINT = ( __lock_key >> 32 ) & 4294967295 AND objid::BIGINT = __lock_key & 4294967295
     ) THEN
         RETURN;
+    END IF;
+    -- nested, as the query is planned only where the table exists
+    IF to_regclass( 'hafd.account_operations_reorder_steps' ) IS NOT NULL THEN
+        IF EXISTS ( SELECT 1 FROM hafd.account_operations_reorder_steps WHERE kind IN ( 'copied', 'attached' ) ) THEN
+            RAISE NOTICE 'Keeping the steps of the reorder of hafd.account_operations, whose sorted rows are in the table';
+            RETURN;
+        END IF;
     END IF;
     FOR __table IN
         SELECT relname FROM pg_class

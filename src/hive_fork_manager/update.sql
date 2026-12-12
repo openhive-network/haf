@@ -812,6 +812,9 @@ BEGIN
     AND hrt.shadow_table_name IS NULL -- is not a shadow table
     AND spr.tables IS NULL -- is not a state provider table
     AND ist.table_name NOT LIKE 'operation\_stage\_chunk\_%' -- is not a chunk of the operation stage, which hived drops
+    -- is not a work table of a reorder of hafd.account_operations, which the update keeps once it records the reorder's
+    -- sorted rows (drop_interrupted_account_operations_reorder) and the restore drops
+    AND ist.table_name NOT LIKE 'account\_operations\_reorder\_%'
     -- is not a partition, e.g. of hafd.account_operations, whose partitions its reorder replaces and a database
     -- created before it was partitioned lacks; the partitioned table itself is compared
     AND NOT EXISTS( SELECT 1 FROM pg_class c WHERE c.relnamespace = 'hafd'::regnamespace AND c.relname = ist.table_name AND c.relispartition )
