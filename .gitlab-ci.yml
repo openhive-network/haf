@@ -1005,6 +1005,28 @@ haf_image_build_pg17:
         docker push ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
       fi
 
+# Named tags survive the registry cleanup policy that expires commit tags, so
+# consumers (and QUICK_TEST_HAF_IMAGE) can always resolve HAF develop. Needs only
+# the build, so a failing test job does not hold back the tag.
+publish_haf_develop_tag:
+  extends: .docker_image_builder_job
+  stage: build_and_test_phase_1
+  needs:
+    - job: haf_image_build
+      artifacts: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+  script:
+    - !reference [.script_registry_login_gitlab, script]
+    # imagetools copies the manifest as is, so :develop keeps the build image's digest
+    - |
+      echo "Tagging ${HAF_IMAGE_NAME} as ${CI_REGISTRY_IMAGE}:develop"
+      docker buildx imagetools create --tag "${CI_REGISTRY_IMAGE}:develop" "${HAF_IMAGE_NAME}"
+      docker buildx imagetools inspect "${CI_REGISTRY_IMAGE}:develop"
+  tags:
+    - public-runner-docker
+    - $RUNNER_TRUST
+
 .haf-service: &haf-service
   name: $HAF_IMAGE_NAME
   alias: haf-instance
