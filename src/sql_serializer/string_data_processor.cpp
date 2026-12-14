@@ -17,7 +17,7 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
       return result;
     };
 
-    m_wrapped_processor = std::make_unique< data_processor >( std::move(description), std::move(short_description), fn_wrapped_with_transaction, api_trigger );
+    m_wrapped_processor = std::make_unique< data_processor >( std::move(description), std::move(short_description), fn_wrapped_with_transaction, api_trigger, app );
     }
 
     string_data_processor::~string_data_processor() {

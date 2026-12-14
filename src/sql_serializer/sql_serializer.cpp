@@ -910,7 +910,7 @@ void sql_serializer_plugin_impl::on_post_apply_block(const block_notification& n
   }
   catch (...)
   {
-    theApp.kill();
+    theApp.generate_interrupt_request();
     throw;
   }
 }

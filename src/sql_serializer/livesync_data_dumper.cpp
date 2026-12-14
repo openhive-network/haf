@@ -327,25 +327,25 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
       catch (const pqxx::failure& ex)
       {
         elog("Write-ahead log processor detected SQL error: ${what}", ("what", ex.what()));
-        _app.kill();
+        _app.generate_interrupt_request();
         throw;
       }
       catch (const fc::exception& ex)
       {
         elog("Write-ahead log processor detected error: ${ex}", (ex));
-        _app.kill();
+        _app.generate_interrupt_request();
         throw;
       }
       catch (const std::exception& ex)
       {
         elog("Write-ahead log processor detected error: ${what}", ("what", ex.what()));
-        _app.kill();
+        _app.generate_interrupt_request();
         throw;
       }
       catch (...)
       {
         elog("Write-ahead log processor detected unknown error");
-        _app.kill();
+        _app.generate_interrupt_request();
         throw;
       }
 

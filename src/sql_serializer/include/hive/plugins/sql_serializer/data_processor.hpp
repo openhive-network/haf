@@ -6,6 +6,8 @@
 
 #include <fc/optional.hpp>
 
+#include <appbase/application.hpp>
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -37,7 +39,8 @@ public:
   typedef std::pair<size_t, bool> data_processing_status;
   typedef std::function<data_processing_status(const data_chunk_ptr& dataPtr)> data_processing_fn;
 
-  data_processor( std::string description, std::string short_description, const data_processing_fn& dataProcessor, std::shared_ptr< block_num_rendezvous_trigger > api_trigger );
+  /// A processing failure requests an interrupt of app, which ends hived; a failure other than a cancelled query is also rethrown from join().
+  data_processor( std::string description, std::string short_description, const data_processing_fn& dataProcessor, std::shared_ptr< block_num_rendezvous_trigger > api_trigger, appbase::application& app );
   ~data_processor();
 
   data_processor(data_processor&&) = delete;
@@ -67,6 +70,7 @@ private:
 
   void enqueue( queued_batch&& batch );
   void handle_exception( std::exception_ptr exception_ptr );
+  void stop_node();
   void notify_processing_finished();
   void notify_processing_finished_if_drained();
 
@@ -89,6 +93,7 @@ private:
   size_t _total_processed_records;
 
   std::shared_ptr< block_num_rendezvous_trigger > _randezvous_trigger;
+  appbase::application& _app;
 };
 
 }}} /// hive::plugins::sql_serializer

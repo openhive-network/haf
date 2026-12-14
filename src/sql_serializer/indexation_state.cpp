@@ -16,8 +16,6 @@
 
 #include <exception>
 
-#include <unistd.h>
-#include <signal.h>
 #include <type_traits>
 #include <thread>
 
@@ -415,16 +413,16 @@ indexation_state::update_state(
        && last_block_num != _psql_head_at_startup + 1 ) {
     /* A plain throw is not enough here: block-notification handlers run under a
      * catch-and-log wrapper (database.cpp notify_pre_apply_block), so an exception
-     * alone lets hived keep syncing while HAF dumps nothing. Follow the
-     * data_processor::kill_node pattern - signal our own process for an orderly
-     * shutdown - and still throw to abort this handler invocation. */
+     * alone lets hived keep syncing while HAF dumps nothing. Request an interrupt for
+     * an orderly shutdown, as data_processor does, and still throw to abort this
+     * handler invocation. */
     elog( "A previous massive sync was interrupted before its indexes were restored, and continuing "
           "to sync it over P2P would corrupt the data: blocks are dumped up to ${dumped} but the "
           "sync resumes at block ${incoming} (a lower value re-dumps duplicate rows, a higher one "
           "leaves a silent hole). Either replay from a block_log (replay realigns with the "
           "already-dumped data), or wipe the HAF database and sync from scratch.",
           ( "incoming", last_block_num )( "dumped", _psql_head_at_startup ) );
-    kill( getpid(), SIGINT );
+    theApp.generate_interrupt_request();
     FC_THROW_EXCEPTION( fc::assert_exception,
       "Refusing to resume interrupted massive sync: dumped head ${dumped}, incoming block ${incoming}",
       ( "incoming", last_block_num )( "dumped", _psql_head_at_startup ) );
