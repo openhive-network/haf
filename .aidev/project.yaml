@@ -119,7 +119,7 @@ verification:
         # The testnet HAF image of #567's 7683c547 (hived 1.28.10, which the locked hiveio-api
         # requires; it keeps af18c3a1's #433/#468 fixes, #482's contexts compactor and #550/#552's
         # massive sync vacuum) with the haf-local-tools venv: .aidev/runtime/build.sh --system --push.
-        image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:dcf041cc6f87f75dbc213ce94964f85430ac4c115a9a748904859112aebacaff"
+        image: "registry.gitlab.syncad.com/hive/haf/aidev-system-tests@sha256:6ab7f9e03df225ab19e1265d694a9e15856f8c3011a9d15e3316f0217906e818"
         # What build.sh --system hashes into the image's tag: a commit that moves one of
         # these and re-pins `image` with it runs in its own image (a paired bump); a re-pin
         # without one still needs a maintainer's approval.
