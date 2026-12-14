@@ -3,9 +3,10 @@
 #include <hive/plugins/sql_serializer/data_processor.hpp>
 #include <hive/plugins/sql_serializer/block_num_rendezvous_trigger.hpp>
 
+#include <appbase/application.hpp>
+
 #include <algorithm>
 #include <chrono>
-#include <csignal>
 #include <cstdint>
 #include <deque>
 #include <future>
@@ -44,7 +45,7 @@ namespace {
           std::lock_guard< std::mutex > lk( _mtx );
           _processed.push_back( number );
           return data_processor::data_processing_status();
-        }, _rendezvous )
+        }, _rendezvous, _app )
     {}
 
     /// Lets a failed check end the test instead of leaving the processing or a trigger thread blocked.
@@ -97,16 +98,9 @@ namespace {
     std::once_flag _release_flag;
     std::shared_future< void > _released;
     std::shared_ptr< block_num_rendezvous_trigger > _rendezvous;
+    appbase::application _app;
     data_processor _processor;
     std::deque< std::future< void > > _triggers;
-  };
-
-  /// A processing failure stops the node with SIGINT, which would end the test run.
-  struct sigint_ignored
-  {
-    sigint_ignored() : _previous( std::signal( SIGINT, SIG_IGN ) ) {}
-    ~sigint_ignored() { std::signal( SIGINT, _previous ); }
-    void (*_previous)( int );
   };
 }
 
@@ -197,7 +191,6 @@ BOOST_AUTO_TEST_CASE( empty_batch_is_reported_after_the_batches_queued_before_it
 
 BOOST_AUTO_TEST_CASE( batches_of_a_failed_processor_are_not_reported )
 {
-  sigint_ignored guard;
   gated_processor p;
   p._failing_number = 1;
 
@@ -207,6 +200,7 @@ BOOST_AUTO_TEST_CASE( batches_of_a_failed_processor_are_not_reported )
 
   p.release();
   BOOST_CHECK_THROW( p._processor.join(), std::runtime_error );
+  BOOST_CHECK( p._app.is_interrupt_request() );
 
   BOOST_CHECK( p.trigger_async( 3 ).wait_for( 10s ) == std::future_status::ready );
   BOOST_CHECK( p.report_empty_async( 4 ).wait_for( 10s ) == std::future_status::ready );

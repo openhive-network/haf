@@ -1341,7 +1341,7 @@ indexes_controler::start_restore_indexes( const std::string& table_name, std::st
       );
     ilog("The ${objects_name} have been created...", ("objects_name", objects_name ) );
     return data_processor::data_processing_status();
-  }, nullptr );
+  }, nullptr, theApp );
 
   processor->trigger(data_processor::data_chunk_ptr(), 0);
   return processor;

@@ -10,26 +10,17 @@
 
 #include <exception>
 
-#include <unistd.h>
-#include <signal.h>
-
-namespace {
-  void kill_node() {
-    elog( "An error occured and HAF is stopping synchronization..." );
-    kill( getpid(), SIGINT );
-  }
-}
-
 namespace hive { namespace plugins { namespace sql_serializer {
 
-data_processor::data_processor( std::string description, std::string short_description, const data_processing_fn& dataProcessor, std::shared_ptr< block_num_rendezvous_trigger > api_trigger) :
+data_processor::data_processor( std::string description, std::string short_description, const data_processing_fn& dataProcessor, std::shared_ptr< block_num_rendezvous_trigger > api_trigger, appbase::application& app ) :
   _description(std::move(description)),
   _short_description(std::move(short_description)),
   _cancel(false),
   _continue(true),
   _is_processing_data( false ),
   _total_processed_records(0),
-  _randezvous_trigger( std::move( api_trigger ) )
+  _randezvous_trigger( std::move( api_trigger ) ),
+  _app( app )
 {
   auto body = [this, dataProcessor]() -> void
   {
@@ -207,6 +198,12 @@ void data_processor::join()
   dlog("Data processor: ${d} finished execution...", ("d", _description));
 }
 
+void data_processor::stop_node()
+{
+  elog( "An error occured and HAF is stopping synchronization..." );
+  _app.generate_interrupt_request();
+}
+
 void
 data_processor::handle_exception( std::exception_ptr exception_ptr ) {
   try {
@@ -224,36 +221,36 @@ data_processor::handle_exception( std::exception_ptr exception_ptr ) {
     if (ex.sqlstate() == "57014") // query cancelled
     {
       wlog("Data processor ${d} detected SQL cancellation. Failing statement: `${q}', error: ${e}.", ("d", _description)("q", ex.query())("e", ex.what()));
-      kill_node();
+      stop_node();
     }
     else
     {
       elog("Data processor ${d} detected SQL statement execution failure. Failing statement: `${q}'.", ("d", _description)("q", ex.query()));
-      kill_node();
+      stop_node();
       throw;
     }
   }
   catch(const pqxx::failure& ex)
   {
     elog("Data processor ${d} detected SQL execution failure: ${e}", ("d", _description)("e", ex.what()));
-    kill_node();
+    stop_node();
     throw;
   }
   catch(const fc::exception& ex)
   {
     elog("Data processor ${d} execution failed: ${e}", ("d", _description)("e", ex.what()));
-    kill_node();
+    stop_node();
     throw;
   }
   catch(const std::exception& ex)
   {
     elog("Data processor ${d} execution failed: ${e}", ("d", _description)("e", ex.what()));
-    kill_node();
+    stop_node();
     throw;
   }
   catch(...) {
     elog("Data processor ${d} execution failed: unknown exception", ("d", _description));
-    kill_node();
+    stop_node();
     throw;
   }
 }
