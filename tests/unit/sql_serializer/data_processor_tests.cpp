@@ -2,8 +2,13 @@
 
 #include <hive/plugins/sql_serializer/data_processor.hpp>
 #include <hive/plugins/sql_serializer/block_num_rendezvous_trigger.hpp>
+#include <hive/plugins/sql_serializer/exit_codes.hpp>
+
+#include <hive/utilities/failure_exit.hpp>
 
 #include <appbase/application.hpp>
+
+#include <pqxx/pqxx>
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +22,8 @@
 
 using hive::plugins::sql_serializer::data_processor;
 using hive::plugins::sql_serializer::block_num_rendezvous_trigger;
+using hive::plugins::sql_serializer::SYNC_FAILED_EXIT_CODE;
+using hive::utilities::get_requested_failure_exit_code;
 
 namespace {
   using namespace std::chrono_literals;
@@ -42,6 +49,8 @@ namespace {
           const uint32_t number = static_cast< const numbered_chunk& >( *chunk )._number;
           if ( number == _failing_number )
             throw std::runtime_error( "simulated processing failure" );
+          if ( number == _cancelled_number )
+            throw pqxx::sql_error( "canceling statement due to user request", "SELECT 1", "57014" );
           std::lock_guard< std::mutex > lk( _mtx );
           _processed.push_back( number );
           return data_processor::data_processing_status();
@@ -90,6 +99,7 @@ namespace {
     };
 
     uint32_t _failing_number = 0;
+    uint32_t _cancelled_number = 0;
     std::mutex _mtx;
     std::vector< uint32_t > _processed;
     std::vector< uint32_t > _reported;
@@ -201,12 +211,41 @@ BOOST_AUTO_TEST_CASE( batches_of_a_failed_processor_are_not_reported )
   p.release();
   BOOST_CHECK_THROW( p._processor.join(), std::runtime_error );
   BOOST_CHECK( p._app.is_interrupt_request() );
+  BOOST_CHECK_EQUAL( get_requested_failure_exit_code( p._app ), SYNC_FAILED_EXIT_CODE );
 
   BOOST_CHECK( p.trigger_async( 3 ).wait_for( 10s ) == std::future_status::ready );
   BOOST_CHECK( p.report_empty_async( 4 ).wait_for( 10s ) == std::future_status::ready );
 
   BOOST_CHECK( p.processed().empty() );
   BOOST_CHECK( p.reported().empty() );
+}
+
+BOOST_AUTO_TEST_CASE( query_cancelled_while_running_is_a_failure )
+{
+  gated_processor p;
+  p._cancelled_number = 1;
+
+  BOOST_REQUIRE( p.trigger_async( 1 ).wait_for( 10s ) == std::future_status::ready );
+  p.wait_until_first_chunk_is_processing();
+
+  p.release();
+  BOOST_CHECK_NO_THROW( p._processor.join() );
+  BOOST_CHECK( p._app.is_interrupt_request() );
+  BOOST_CHECK_EQUAL( get_requested_failure_exit_code( p._app ), SYNC_FAILED_EXIT_CODE );
+}
+
+BOOST_AUTO_TEST_CASE( query_cancelled_while_stopping_is_no_failure )
+{
+  gated_processor p;
+  p._cancelled_number = 1;
+
+  BOOST_REQUIRE( p.trigger_async( 1 ).wait_for( 10s ) == std::future_status::ready );
+  p.wait_until_first_chunk_is_processing();
+  p._app.generate_interrupt_request();
+
+  p.release();
+  BOOST_CHECK_NO_THROW( p._processor.join() );
+  BOOST_CHECK_EQUAL( get_requested_failure_exit_code( p._app ), 0 );
 }
 
 BOOST_AUTO_TEST_CASE( cancelled_processor_reports_each_batch_at_most_once )
