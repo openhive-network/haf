@@ -39,7 +39,7 @@ public:
   typedef std::pair<size_t, bool> data_processing_status;
   typedef std::function<data_processing_status(const data_chunk_ptr& dataPtr)> data_processing_fn;
 
-  /// A processing failure requests an interrupt of app, which ends hived; a failure other than a cancelled query is also rethrown from join().
+  /// A processing failure ends app with SYNC_FAILED_EXIT_CODE, a query cancelled while app is not stopping included; a failure other than a cancelled query is also rethrown from join().
   data_processor( std::string description, std::string short_description, const data_processing_fn& dataProcessor, std::shared_ptr< block_num_rendezvous_trigger > api_trigger, appbase::application& app );
   ~data_processor();
 
