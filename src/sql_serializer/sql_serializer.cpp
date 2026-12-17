@@ -1,6 +1,7 @@
 #include <iostream>
 #include <cstdint>
 #include <hive/plugins/sql_serializer/sql_serializer_plugin.hpp>
+#include <hive/plugins/sql_serializer/exit_codes.hpp>
 
 #include <hive/plugins/sql_serializer/cached_data.h>
 #include <hive/plugins/sql_serializer/indexation_state.hpp>
@@ -32,6 +33,7 @@
 #include <hive/protocol/operations.hpp>
 #include <hive/protocol/hive_operations.hpp>
 
+#include <hive/utilities/failure_exit.hpp>
 #include <hive/utilities/signal.hpp>
 
 #include <hive/plugins/sql_serializer/blockchain_data_filter.hpp>
@@ -64,6 +66,11 @@ namespace plugins
 namespace sql_serializer
 {
 namespace bfs = boost::filesystem;
+
+static_assert( SYNC_FAILED_EXIT_CODE != RESUME_REFUSED_EXIT_CODE );
+static_assert( SYNC_FAILED_EXIT_CODE != hive::plugins::chain::STARTUP_REFUSED_EXIT_CODE && RESUME_REFUSED_EXIT_CODE != hive::plugins::chain::STARTUP_REFUSED_EXIT_CODE );
+static_assert( SYNC_FAILED_EXIT_CODE != hive::chain::IRREVERSIBLE_STATE_MIGRATION_FAILED_EXIT_CODE
+  && RESUME_REFUSED_EXIT_CODE != hive::chain::IRREVERSIBLE_STATE_MIGRATION_FAILED_EXIT_CODE );
 
 bool is_database_correct( const std::string& database_url, bool force_open_inconsistant, appbase::application& app )
 {
@@ -910,7 +917,7 @@ void sql_serializer_plugin_impl::on_post_apply_block(const block_notification& n
   }
   catch (...)
   {
-    theApp.generate_interrupt_request();
+    hive::utilities::request_failure_exit( theApp, SYNC_FAILED_EXIT_CODE );
     throw;
   }
 }

@@ -1,10 +1,13 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/data_processor.hpp>
+#include <hive/plugins/sql_serializer/exit_codes.hpp>
 
 #include <fc/exception/exception.hpp>
 #include <fc/log/logger.hpp>
 #include <fc/thread/thread.hpp>
 #include <appbase/application.hpp>
+
+#include <hive/utilities/failure_exit.hpp>
 
 #include <boost/exception/diagnostic_information.hpp>
 
@@ -201,7 +204,7 @@ void data_processor::join()
 void data_processor::stop_node()
 {
   elog( "An error occured and HAF is stopping synchronization..." );
-  _app.generate_interrupt_request();
+  hive::utilities::request_failure_exit( _app, SYNC_FAILED_EXIT_CODE );
 }
 
 void
@@ -221,7 +224,9 @@ data_processor::handle_exception( std::exception_ptr exception_ptr ) {
     if (ex.sqlstate() == "57014") // query cancelled
     {
       wlog("Data processor ${d} detected SQL cancellation. Failing statement: `${q}', error: ${e}.", ("d", _description)("q", ex.query())("e", ex.what()));
-      stop_node();
+      // indexes_interruptor cancels the index queries once hived is stopping, which is no failure
+      if ( !_app.is_interrupt_request() )
+        stop_node();
     }
     else
     {
