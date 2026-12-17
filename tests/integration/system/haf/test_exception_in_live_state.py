@@ -43,4 +43,6 @@ def test_exception_in_live_state(haf_node):
     assert process_error.returncode == SYNC_FAILED_EXIT_CODE
 
     log = (haf_node.directory / "stderr.log").read_text(errors="replace")
-    assert "HAF is stopping synchronization" in log
+    # in LIVE state the data reaches the database through the write-ahead log processor
+    assert "Write-ahead log processor detected SQL error" in log
+    assert "check_length" in log
