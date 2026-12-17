@@ -628,34 +628,21 @@ detect_changes:
         echo "SQL-only change detected - will build thin overlay"
       fi
 
-      # Build cached image name if we have a cached commit
-      if [[ -n "$CACHED_COMMIT" ]]; then
-        CACHE_SHORT="${CACHED_COMMIT:0:8}"
-        # Allow PG_IMAGE_SUBPATH to override the network-derived subpath
-        if [[ -n "${PG_IMAGE_SUBPATH:-}" ]]; then
-          CACHED_IMAGE="registry.gitlab.syncad.com/hive/haf/${PG_IMAGE_SUBPATH}:${CACHE_SHORT}"
-          IMAGE_SUBPATH="${PG_IMAGE_SUBPATH}"
-        else
-          case "${HIVE_NETWORK_TYPE:-mainnet}" in
-            testnet)
-              CACHED_IMAGE="registry.gitlab.syncad.com/hive/haf/testnet:${CACHE_SHORT}"
-              IMAGE_SUBPATH="testnet"
-              ;;
-            mirrornet)
-              CACHED_IMAGE="registry.gitlab.syncad.com/hive/haf/mirrornet:${CACHE_SHORT}"
-              IMAGE_SUBPATH="mirrornet"
-              ;;
-            *)
-              CACHED_IMAGE="registry.gitlab.syncad.com/hive/haf:${CACHE_SHORT}"
-              IMAGE_SUBPATH=""
-              ;;
-          esac
-        fi
+      # The job's registry path under hive/haf: PG_IMAGE_SUBPATH overrides the
+      # network-derived subpath. Set it for every build mode so smart-image-build
+      # reports this variant's IMAGE_NAME (the release-tag reuse below checks it).
+      if [[ -n "${PG_IMAGE_SUBPATH:-}" ]]; then
+        IMAGE_SUBPATH="${PG_IMAGE_SUBPATH}"
+      else
+        case "${HIVE_NETWORK_TYPE:-mainnet}" in
+          testnet|mirrornet) IMAGE_SUBPATH="${HIVE_NETWORK_TYPE}" ;;
+          *) IMAGE_SUBPATH="" ;;
+        esac
       fi
 
-      # Ensure IMAGE_SUBPATH is set from PG_IMAGE_SUBPATH even without cached commit
-      if [[ -n "${PG_IMAGE_SUBPATH:-}" ]] && [[ -z "${IMAGE_SUBPATH:-}" ]]; then
-        IMAGE_SUBPATH="${PG_IMAGE_SUBPATH}"
+      # Build cached image name if we have a cached commit
+      if [[ -n "$CACHED_COMMIT" ]]; then
+        CACHED_IMAGE="registry.gitlab.syncad.com/hive/haf${IMAGE_SUBPATH:+/${IMAGE_SUBPATH}}:${CACHED_COMMIT:0:8}"
       fi
 
       # Build smart-image-build arguments
