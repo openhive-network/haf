@@ -683,7 +683,19 @@ void indexation_state::flush_all_cached_data( cached_data_t& cached_data, int la
     } else {
       move_irreversible_blocks( cached_data );
     }
+  } else if ( get_state() == INDEXATION::P2P ) {
+    // hived reopens its state at its last irreversible block and gets the blocks above it from P2P again,
+    // while the massive sync's dumper writes to the irreversible tables only.
+    if ( !cached_data.blocks.empty() ) {
+      if ( _irreversible_block_num == NO_IRREVERSIBLE_BLOCK )
+        ilog( "P2P shutdown: no block became irreversible during the P2P sync, discarding all cached blocks" );
+      else
+        ilog( "P2P shutdown: flushing irreversible blocks up to ${b}, discarding reversible blocks beyond that",
+              ("b", _irreversible_block_num) );
+    }
+    move_irreversible_blocks( cached_data );
   } else {
+    // A replay applies irreversible blocks only.
     force_trigger_flush_with_all_data( cached_data, last_block_num );
   }
 }
