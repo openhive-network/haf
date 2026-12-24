@@ -23,8 +23,8 @@ def test_application_index_replay(haf_node):
     connect_nodes(init_node, haf_node)
     init_node.wait_for_block_with_number(25)
     init_node.wait_for_irreversible_block(2)
-    # Replayed, not synced over P2P: hived restarts from its last irreversible block, which a replay moves to the block
-    # it stops at. After a P2P sync it is still 0 here, and HAF refuses to start on a state behind the database.
+    # Replayed, not synced over P2P: a replay moves hived's last irreversible block to the block it stops at. After
+    # a P2P sync to block 2 it is still 0, and the stop writes no block.
     # Truncated, because hived refuses to sync on with a block log ahead of its state.
     haf_node.run(
         replay_from=get_truncated_block_log(init_node, 2),
@@ -48,11 +48,15 @@ def test_application_index_replay(haf_node):
     assert_index_does_not_exist(session, 'hafd', 'operations', 'hive_operations_vote_author_permlink')
 
     # Synced over P2P: the run exits still in the massive sync, while a replay to its stop block ends with the restore
-    # of all missing indexes, the registered ones included
+    # of all missing indexes, the registered ones included. The stop writes the irreversible blocks only: at block 26
+    # the testnet's last irreversible block is 5, as it trails the head by 21 blocks before block 30.
+    # hived ends the massive sync once its head block is less than a minute old, so its clock is ahead to keep it there.
     haf_node.run(
-        exit_at_block=5,
+        exit_at_block=26,
+        time_control=tt.OffsetTimeControl(offset="+10m"),
     )
 
     # THEN
+    assert haf_node.query_one("SELECT hive.get_sync_state()::text") == "P2P"
     assert haf_node.query_one("SELECT MAX(num) FROM hafd.blocks") == 5
     assert_index_does_not_exist(session, 'hafd', 'operations', 'hive_operations_vote_author_permlink')
