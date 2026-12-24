@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/indexation_state.hpp>
 #include <hive/plugins/sql_serializer/exit_codes.hpp>
+#include <hive/plugins/sql_serializer/sync_failure.hpp>
 
 #include <hive/plugins/sql_serializer/all_accounts_dumper.h>
 #include <hive/plugins/sql_serializer/cached_data.h>
@@ -533,11 +534,6 @@ indexation_state::update_state(
       _indexes_controler.enable_indexes();
       _indexes_controler.enable_constrains();
       std::thread([this]() {
-        // the monitor's own queries are cancelled once hived is stopping (indexes_interruptor), which is no failure
-        const auto end_hived = [this]() {
-          if ( !theApp.is_interrupt_request() )
-            hive::utilities::request_failure_exit( theApp, SYNC_FAILED_EXIT_CODE );
-        };
         try
         {
           _indexes_controler.poll_and_create_indexes();
@@ -546,18 +542,18 @@ indexation_state::update_state(
         {
           elog("Fatal error in poll_and_create_indexes thread: ${e}.", ("e", e.to_detail_string()));
           elog("Requesting graceful shutdown.");
-          end_hived();
+          end_hived_after_sync_failure( theApp );
         }
         catch (const std::exception& e)
         {
           elog("Fatal error in poll_and_create_indexes thread: ${e}.", ("e", e.what()));
           elog("Requesting graceful shutdown.");
-          end_hived();
+          end_hived_after_sync_failure( theApp );
         }
         catch (...)
         {
           elog("Unknown fatal error in poll_and_create_indexes thread. Requesting graceful shutdown.");
-          end_hived();
+          end_hived_after_sync_failure( theApp );
         }
       }).detach();
       _dumper = std::make_unique< livesync_data_dumper >(

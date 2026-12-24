@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/sql_serializer_plugin.hpp>
 #include <hive/plugins/sql_serializer/exit_codes.hpp>
+#include <hive/plugins/sql_serializer/sync_failure.hpp>
 
 #include <hive/plugins/sql_serializer/cached_data.h>
 #include <hive/plugins/sql_serializer/indexation_state.hpp>
@@ -33,7 +34,6 @@
 #include <hive/protocol/operations.hpp>
 #include <hive/protocol/hive_operations.hpp>
 
-#include <hive/utilities/failure_exit.hpp>
 #include <hive/utilities/signal.hpp>
 
 #include <hive/plugins/sql_serializer/blockchain_data_filter.hpp>
@@ -917,7 +917,7 @@ void sql_serializer_plugin_impl::on_post_apply_block(const block_notification& n
   }
   catch (...)
   {
-    hive::utilities::request_failure_exit( theApp, SYNC_FAILED_EXIT_CODE );
+    end_hived_after_sync_failure( theApp );
     throw;
   }
 }

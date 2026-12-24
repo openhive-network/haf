@@ -1,11 +1,10 @@
 #include <cstdint>
 #include <hive/plugins/sql_serializer/livesync_data_dumper.h>
-#include <hive/plugins/sql_serializer/exit_codes.hpp>
+#include <hive/plugins/sql_serializer/sync_failure.hpp>
 #include <transactions_controller/transaction_controllers.hpp>
 
 #include <hive/chain/database.hpp>
 #include <hive/chain/notifications.hpp>
-#include <hive/utilities/failure_exit.hpp>
 #include <hive/utilities/signal.hpp>
 
 #include <fc/thread/thread.hpp>
@@ -329,25 +328,25 @@ namespace hive{ namespace plugins{ namespace sql_serializer {
       catch (const pqxx::failure& ex)
       {
         elog("Write-ahead log processor detected SQL error: ${what}", ("what", ex.what()));
-        hive::utilities::request_failure_exit( _app, SYNC_FAILED_EXIT_CODE );
+        end_hived_after_sync_failure( _app );
         throw;
       }
       catch (const fc::exception& ex)
       {
         elog("Write-ahead log processor detected error: ${ex}", (ex));
-        hive::utilities::request_failure_exit( _app, SYNC_FAILED_EXIT_CODE );
+        end_hived_after_sync_failure( _app );
         throw;
       }
       catch (const std::exception& ex)
       {
         elog("Write-ahead log processor detected error: ${what}", ("what", ex.what()));
-        hive::utilities::request_failure_exit( _app, SYNC_FAILED_EXIT_CODE );
+        end_hived_after_sync_failure( _app );
         throw;
       }
       catch (...)
       {
         elog("Write-ahead log processor detected unknown error");
-        hive::utilities::request_failure_exit( _app, SYNC_FAILED_EXIT_CODE );
+        end_hived_after_sync_failure( _app );
         throw;
       }
 
