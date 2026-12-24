@@ -1,8 +1,8 @@
 -- A consumer of the operation stage that trails about one cap behind the front, at the chunk of the slowest consumer
--- the stage retains, needs by turns just within the cap and one chunk more. Once ignored, it is retained again only
--- once it needs no more than the cap less one chunk, so it keeps its state instead of being ignored and retained at each
--- step; retained, it moves within one chunk under the cap and stays retained. A consumer that falls far behind is still
--- ignored.
+-- the stage retains, swings by turns between just within the cap, one chunk more and one chunk less. Once ignored, it is
+-- retained again only once it needs no more than the cap less two chunks, so it keeps its state instead of being ignored
+-- and retained at each step; retained, it moves within two chunks under the cap and stays retained. A consumer that
+-- falls far behind is still ignored.
 
 CREATE OR REPLACE PROCEDURE haf_admin_test_given()
         LANGUAGE 'plpgsql'
@@ -46,16 +46,16 @@ LANGUAGE 'plpgsql'
 $BODY$
 DECLARE
     -- fast_ctx stays at 100000, so the front is block 110000 and a consumer at block b needs ( 100000 - b ) / 10000 + 1
-    -- chunks: at 80000 3, at 70000 4, at 60000 5, at 0 11
+    -- chunks: at 80000 3, at 70000 4, at 60000 5, at 50000 6, at 0 11
     __mid INTEGER[] := ARRAY[ 70000, 70000, 70000, 70000, 70000, 80000, 80000, 80000, 80000, 80000, 80000 ];
-    __slow INTEGER[] := ARRAY[ 70000, 60000, 70000, 60000, 70000, 80000, 70000, 80000, 70000, 0, 80000 ];
+    __slow INTEGER[] := ARRAY[ 60000, 50000, 70000, 50000, 70000, 80000, 60000, 80000, 70000, 0, 80000 ];
     __chunk BIGINT;
     __cap BIGINT;
     __ignored TEXT[] := '{}';
     __step INTEGER;
 BEGIN
     __chunk := ( SELECT c.needed_bytes FROM hive.operation_stage_consumers( 1000000000000, 10000 ) c WHERE c.name = 'fast_ctx' );
-    __cap := 4 * __chunk;
+    __cap := 5 * __chunk;
     INSERT INTO public.band_observations VALUES ( __chunk, '{}', '{}', '{}' );
 
     -- each step decides as hived's stager does: with the consumers it ignored at the previous one
@@ -81,13 +81,14 @@ DECLARE
 BEGIN
     SELECT * INTO __o FROM public.band_observations;
     ASSERT __o.chunk_bytes > 0, format( 'A chunk is estimated at %s bytes', __o.chunk_bytes );
-    -- without the margin slow_ctx, at mid_ctx's chunk and within the cap, would be retained again at steps 3 and 5
+    -- with a one-chunk margin slow_ctx, at mid_ctx's chunk and one chunk under the cap, would be retained again at steps
+    -- 3 and 5
     ASSERT __o.slow_retained[ 1 : 5 ] = ARRAY[ TRUE, FALSE, FALSE, FALSE, FALSE ]
-        , format( 'Moving within one chunk above and at the cap, slow_ctx was retained %s', __o.slow_retained[ 1 : 5 ] );
+        , format( 'Swinging two chunks between one above and one under the cap, slow_ctx was retained %s', __o.slow_retained[ 1 : 5 ] );
     ASSERT __o.slow_retained[ 6 : 9 ] = ARRAY[ TRUE, TRUE, TRUE, TRUE ]
-        , format( 'Back one chunk under the cap and then moving within one chunk under it, slow_ctx was retained %s', __o.slow_retained[ 6 : 9 ] );
+        , format( 'Back two chunks under the cap and then moving within two chunks under it, slow_ctx was retained %s', __o.slow_retained[ 6 : 9 ] );
     ASSERT __o.slow_retained[ 10 : 11 ] = ARRAY[ FALSE, TRUE ]
-        , format( 'Falling far behind and coming back one chunk under the cap, slow_ctx was retained %s', __o.slow_retained[ 10 : 11 ] );
+        , format( 'Falling far behind and coming back two chunks under the cap, slow_ctx was retained %s', __o.slow_retained[ 10 : 11 ] );
     ASSERT __o.mid_retained = array_fill( TRUE, ARRAY[ 11 ] ), format( 'mid_ctx, within the cap, was retained %s', __o.mid_retained );
     ASSERT __o.fast_retained = array_fill( TRUE, ARRAY[ 11 ] ), format( 'fast_ctx, far inside the cap, was retained %s', __o.fast_retained );
 END;
