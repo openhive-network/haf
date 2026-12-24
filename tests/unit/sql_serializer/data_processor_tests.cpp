@@ -8,12 +8,15 @@
 
 #include <appbase/application.hpp>
 
+#include <fc/exception/exception.hpp>
+
 #include <pqxx/pqxx>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -48,7 +51,7 @@ namespace {
           _released.wait();
           const uint32_t number = static_cast< const numbered_chunk& >( *chunk )._number;
           if ( number == _failing_number )
-            throw std::runtime_error( "simulated processing failure" );
+            _fail();
           if ( number == _cancelled_number )
             throw pqxx::sql_error( "canceling statement due to user request", "SELECT 1", "57014" );
           std::lock_guard< std::mutex > lk( _mtx );
@@ -99,6 +102,7 @@ namespace {
     };
 
     uint32_t _failing_number = 0;
+    std::function< void() > _fail = [] { throw std::runtime_error( "simulated processing failure" ); };
     uint32_t _cancelled_number = 0;
     std::mutex _mtx;
     std::vector< uint32_t > _processed;
@@ -112,6 +116,32 @@ namespace {
     data_processor _processor;
     std::deque< std::future< void > > _triggers;
   };
+
+  /// Fails the processing with failure and expects join() to rethrow it as an Exception.
+  template< typename Exception >
+  void check_exit_code_of_failure( std::function< void() > failure, bool stopping, int expected_exit_code )
+  {
+    gated_processor p;
+    p._failing_number = 1;
+    p._fail = std::move( failure );
+
+    BOOST_REQUIRE( p.trigger_async( 1 ).wait_for( 10s ) == std::future_status::ready );
+    p.wait_until_first_chunk_is_processing();
+    if ( stopping )
+      p._app.generate_interrupt_request();
+
+    p.release();
+    BOOST_CHECK_THROW( p._processor.join(), Exception );
+    BOOST_CHECK( p._app.is_interrupt_request() );
+    BOOST_CHECK_EQUAL( get_requested_failure_exit_code( p._app ), expected_exit_code );
+  }
+
+  template< typename Exception >
+  void check_failure_counts_only_before_stop( const std::function< void() >& failure )
+  {
+    check_exit_code_of_failure< Exception >( failure, false, SYNC_FAILED_EXIT_CODE );
+    check_exit_code_of_failure< Exception >( failure, true, 0 );
+  }
 }
 
 BOOST_AUTO_TEST_SUITE( data_processor_tests )
@@ -246,6 +276,40 @@ BOOST_AUTO_TEST_CASE( query_cancelled_while_stopping_is_no_failure )
   p.release();
   BOOST_CHECK_NO_THROW( p._processor.join() );
   BOOST_CHECK_EQUAL( get_requested_failure_exit_code( p._app ), 0 );
+}
+
+/// The sort of the index restore runs on libpq, which reports its cancelled query as a runtime_error without the sqlstate.
+BOOST_AUTO_TEST_CASE( std_exception_is_a_failure_only_before_the_stop )
+{
+  check_failure_counts_only_before_stop< std::runtime_error >( [] {
+    throw std::runtime_error( "Sorting range 0 of hafd.account_operations failed: ERROR:  canceling statement due to user request" );
+  } );
+}
+
+BOOST_AUTO_TEST_CASE( sql_error_is_a_failure_only_before_the_stop )
+{
+  check_failure_counts_only_before_stop< pqxx::sql_error >( [] {
+    throw pqxx::sql_error( "current transaction is aborted", "SELECT 1", "25P02" );
+  } );
+}
+
+BOOST_AUTO_TEST_CASE( pqxx_failure_is_a_failure_only_before_the_stop )
+{
+  check_failure_counts_only_before_stop< pqxx::broken_connection >( [] {
+    throw pqxx::broken_connection( "lost connection" );
+  } );
+}
+
+BOOST_AUTO_TEST_CASE( fc_exception_is_a_failure_only_before_the_stop )
+{
+  check_failure_counts_only_before_stop< fc::exception >( [] {
+    FC_THROW( "simulated fc failure" );
+  } );
+}
+
+BOOST_AUTO_TEST_CASE( unknown_exception_is_a_failure_only_before_the_stop )
+{
+  check_failure_counts_only_before_stop< int >( [] { throw 1; } );
 }
 
 BOOST_AUTO_TEST_CASE( cancelled_processor_reports_each_batch_at_most_once )

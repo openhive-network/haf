@@ -2,7 +2,6 @@ import os
 import re
 import signal
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -12,6 +11,7 @@ from haf_local_tools.haf_node import HafNode
 from haf_local_tools.system.haf import (
     assert_are_blocks_sync_with_haf_db,
     create_and_run_init_node_with_retry,
+    hived_pid,
     prepare_and_send_transactions,
 )
 
@@ -31,23 +31,6 @@ def row_counts(haf_node: HafNode) -> dict[str, int]:
 def hived_log(haf_node: HafNode) -> str:
     log: str = (haf_node.directory / "stderr.log").read_text(errors="replace")
     return log
-
-
-def hived_pid(haf_node: HafNode) -> int:
-    """The pid of the hived process running on haf_node's data directory (test_tools keeps its process private)."""
-    data_dir = str(haf_node.directory)
-    pids = []
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
-        try:
-            cmdline = (proc / "cmdline").read_bytes().split(b"\0")
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-        if Path(cmdline[0].decode()).name == "hived" and data_dir.encode() in cmdline:
-            pids.append(int(proc.name))
-    assert len(pids) == 1, f"expected one hived on {data_dir}, found pids {pids}"
-    return pids[0]
 
 
 def replay_to(haf_node: HafNode, init_node: tt.InitNode, block_num: int) -> None:

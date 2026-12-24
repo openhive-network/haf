@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
@@ -42,6 +44,23 @@ def create_and_run_init_node_with_retry(max_retries: int = 2, retry_delay: float
                 time.sleep(retry_delay)
             else:
                 raise last_error
+
+
+def hived_pid(haf_node: HafNode) -> int:
+    """The pid of the hived process running on haf_node's data directory (test_tools keeps its process private)."""
+    data_dir = str(haf_node.directory)
+    pids = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            cmdline = (proc / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if Path(cmdline[0].decode()).name == "hived" and data_dir.encode() in cmdline:
+            pids.append(int(proc.name))
+    assert len(pids) == 1, f"expected one hived on {data_dir}, found pids {pids}"
+    return pids[0]
 
 
 def connect_nodes(seed_node: tt.RawNode, peer_node: tt.RawNode) -> None:
