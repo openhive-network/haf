@@ -118,12 +118,14 @@ $BODY$;
 -- more than _cap_bytes is not retained: the stage ignores it.
 -- _ignored names the consumers the caller ignores already. The others are retained while they need no more than
 -- _cap_bytes, so what a retained consumer needs always fits the cap. An ignored one is retained again only once it needs
--- no more than _cap_bytes less one chunk (hive.operation_stage_chunk_estimate()) and also needs its next block from the
+-- no more than _cap_bytes less two chunks (hive.operation_stage_chunk_estimate()) and also needs its next block from the
 -- chunk of the slowest of those others the stage retains, or with none of them from the chunk of the fastest consumer:
--- retaining it then lowers the stager's floor by no chunk, so it never loads a chunk again. One chunk is the step by
--- which a need moves when the consumer or the front passes a chunk, so a consumer that trails about one cap behind the
--- front, its need moving within one chunk of the cap, keeps its state instead of being ignored and retained by turns;
--- a retained one is still ignored as soon as it needs more than the cap. Until it is retained again
+-- retaining it then lowers the stager's floor by no chunk, so it never loads a chunk again. A need moves by a chunk
+-- whenever the consumer or the front passes one, and a consumer that trails about one cap behind the front swings by
+-- about one and a half chunks around the cap as it and the fastest consumer advance by turns; with two chunks it keeps
+-- its state through such swings instead of being ignored and retained by turns. Staying ignored costs it little: while
+-- it trails the slowest retained consumer it reads chunks that consumer keeps. A retained one is still ignored as soon
+-- as it needs more than the cap. Until it is retained again
 -- hive.operation_stage_release keeps the chunks it still needs while they fit the cap, so it reads them as a retained
 -- consumer would.
 CREATE OR REPLACE FUNCTION hive.operation_stage_consumers( _cap_bytes BIGINT, _lookahead_blocks INTEGER, _ignored TEXT[] = '{}' )
@@ -144,7 +146,7 @@ BEGIN
     SELECT w.name, w.current_block_num, w.needed
         , w.needed <= _cap_bytes AND (
               NOT w.was_ignored
-              OR ( w.needed <= _cap_bytes - __chunk_bytes AND w.first_needed >= COALESCE( w.kept_from, w.fastest_from ) ) )
+              OR ( w.needed <= _cap_bytes - 2 * __chunk_bytes AND w.first_needed >= COALESCE( w.kept_from, w.fastest_from ) ) )
     FROM (
         SELECT n.*
             , MIN( n.first_needed ) FILTER ( WHERE NOT n.was_ignored AND n.needed <= _cap_bytes ) OVER () AS kept_from
