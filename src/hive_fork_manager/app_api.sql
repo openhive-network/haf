@@ -6,14 +6,7 @@ AS
 $BODY$
 BEGIN
     PERFORM hive.create_context_data_view( _name );
-    PERFORM hive.create_blocks_view( _name );
-    PERFORM hive.create_transactions_view( _name );
-    PERFORM hive.create_operations_view( _name );
-    PERFORM hive.create_operations_view_extended( _name );
-    PERFORM hive.create_signatures_view( _name );
-    PERFORM hive.create_accounts_view( _name );
-    PERFORM hive.create_account_operations_view( _name );
-    PERFORM hive.create_applied_hardforks_view( _name );
+    PERFORM hive.create_context_views( _name );
 END;
 $BODY$
 ;
@@ -288,14 +281,7 @@ BEGIN
     -- re-create view which mixes irreversible and reversible data
     PERFORM
           hive.context_attach( context.*, __current_block_num )
-        , hive.create_blocks_view(  context.* )
-        , hive.create_transactions_view(  context.* )
-        , hive.create_operations_view(  context.* )
-        , hive.create_operations_view_extended(  context.* )
-        , hive.create_signatures_view(  context.* )
-        , hive.create_accounts_view(  context.* )
-        , hive.create_account_operations_view(  context.* )
-        , hive.create_applied_hardforks_view(  context.* )
+        , hive.create_context_views( context.* )
     FROM unnest( _contexts ) as context;
 END;
 $BODY$
@@ -409,6 +395,10 @@ BEGIN
     FROM hafd.registered_tables hrt
     JOIN hafd.contexts hc ON hrt.context_id = hc.id
     JOIN unnest( _contexts ) as context ON context.text = hc.name;
+
+    -- last, because replacing a view locks out its readers until the caller's transaction ends
+    PERFORM hive.create_context_views( context.* )
+    FROM unnest( _contexts ) as context;
 END;
 $BODY$
 ;
@@ -468,6 +458,10 @@ BEGIN
     JOIN hafd.contexts hc ON hrt.context_id = hc.id
     JOIN unnest( _contexts ) as context ON context.text = hc.name;
 
+    -- last, because replacing a view locks out its readers until the caller's transaction ends,
+    -- and they must not wait for the index builds above
+    PERFORM hive.create_context_views( context.* )
+    FROM unnest( _contexts ) as context;
 END;
 $BODY$
 ;
