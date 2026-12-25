@@ -1195,3 +1195,26 @@ BEGIN
 END;
 $BODY$
 ;
+
+/*
+Creates or replaces every view of a context that shows blockchain data. Which tables the views read depends on
+hafd.contexts.is_forking at the time of the call, so whatever changes it for an attached context has to call this.
+*/
+CREATE OR REPLACE FUNCTION hive.create_context_views( _context_name TEXT )
+    RETURNS void
+    LANGUAGE plpgsql
+    VOLATILE
+AS
+$BODY$
+BEGIN
+    PERFORM hive.create_blocks_view( _context_name );
+    PERFORM hive.create_transactions_view( _context_name );
+    PERFORM hive.create_operations_view( _context_name );
+    PERFORM hive.create_operations_view_extended( _context_name );
+    PERFORM hive.create_signatures_view( _context_name );
+    PERFORM hive.create_accounts_view( _context_name );
+    PERFORM hive.create_account_operations_view( _context_name );
+    PERFORM hive.create_applied_hardforks_view( _context_name );
+END;
+$BODY$
+;

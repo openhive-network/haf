@@ -1353,6 +1353,10 @@ The context will back to last processed irreversible block.
 #### hive.app_contexts_set_non_forking( _array_of_contexts )
 Equivalent of 'hive.app_contexts_set_non_forking' for a group of contexts.
 
+`hive.app_context_set_non_forking` recreates the contexts' views, so that they read irreversible data only. Replacing a view
+takes an `ACCESS EXCLUSIVE` lock on it, held until the caller's transaction ends: queries reading the views wait until then,
+so commit soon after the switch. Nothing is recreated when all the contexts are already non-forking.
+
 #### hive.app_context_set_forking( _context_name )
 Sets given context as forking - means process also reversible data and rewind them during back form abandoned fork.
 
@@ -1362,6 +1366,10 @@ Equivalent of 'hive.app_context_set_forking' for a group of contexts.
 `hive.app_context_set_forking` builds the `hive_rowid` index of every table registered in the contexts, in the caller's
 transaction, unless a valid index of that name already exists; on a big table that keeps the transaction, and with it the
 xmin horizon of the whole database, open for as long as the build lasts. Build them ahead with `hive.app_create_rowid_index`.
+
+After the index builds it recreates the contexts' views, so that they read reversible data from the next block on. Replacing
+a view takes an `ACCESS EXCLUSIVE` lock on it, held until the caller's transaction ends: queries reading the views wait until
+then, so commit soon after the switch. Nothing is recreated when all the contexts are already forking.
 
 #### hive.app_create_rowid_index( _context, _table_schema, _table_name )
 Builds the `hive_rowid` index of a table registered in the context, the index `hive.app_context_set_forking` would otherwise
