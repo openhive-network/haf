@@ -639,6 +639,8 @@ detect_changes:
           *) IMAGE_SUBPATH="" ;;
         esac
       fi
+      # Where add_image_names.sh puts the release/latest/stable names, on every path that ends the job
+      NAMED_REPOSITORY="${CI_REGISTRY_IMAGE}${IMAGE_SUBPATH:+/${IMAGE_SUBPATH}}"
 
       # Build cached image name if we have a cached commit
       if [[ -n "$CACHED_COMMIT" ]]; then
@@ -684,7 +686,7 @@ detect_changes:
       # <path>:<short sha>, the digest downstream stacks pin. Tag pipelines skip
       # detect_changes, so without this they always rebuild and the protected
       # release name lands on a new digest that no pinned stack references.
-      # Reuse the published image so after_script adds the release name to it.
+      # Reuse the published image; add_image_names.sh then adds the release name to it.
       if [[ -n "${CI_COMMIT_TAG:-}" && "${FORCE_BUILD:-}" != "true" && "$BUILD_ACTION" == "build" ]]; then
         if docker manifest inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
           echo "Release tag ${CI_COMMIT_TAG}: reusing published ${IMAGE_NAME} instead of rebuilding"
@@ -746,6 +748,7 @@ detect_changes:
           "$SCRIPTS_PATH/ci-helpers/export-data-from-docker-image.sh" "${CACHED_IMAGE_NAME}" "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}"
           chmod -Rc a+rwx "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}"
           ls -la "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}/"
+          "$SCRIPTS_PATH/ci-helpers/add_image_names.sh" "${CACHED_IMAGE_NAME}" "${NAMED_REPOSITORY}"
           echo "Build skipped - binaries extracted from cached image"
           exit 0
           ;;
@@ -774,6 +777,7 @@ detect_changes:
           "$SCRIPTS_PATH/ci-helpers/export-data-from-docker-image.sh" "${TARGET_IMAGE}" "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}"
           chmod -Rc a+rwx "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}"
           ls -la "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}/"
+          "$SCRIPTS_PATH/ci-helpers/add_image_names.sh" "${TARGET_IMAGE}" "${NAMED_REPOSITORY}"
           echo "Image re-tagged and binaries extracted"
           exit 0
           ;;
@@ -845,6 +849,7 @@ detect_changes:
           chmod -Rc a+rwx "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}"
           ls -la "${BINARY_CACHE_PATH:-$CI_PROJECT_DIR/haf-binaries}/"
 
+          "$SCRIPTS_PATH/ci-helpers/add_image_names.sh" "${TARGET_IMAGE}" "${NAMED_REPOSITORY}"
           echo "SQL overlay build complete"
           exit 0
           ;;
@@ -860,6 +865,12 @@ detect_changes:
     # Initialize submodules for fresh build (required for nested submodules like rocksdb)
     # Uses full submodule init since builds need rocksdb, zstd, fc, etc.
     - !reference [.init_submodules_full, before_script]
+  # Runs only for a full build: the reuse cases above end the job in before_script
+  script:
+    - !reference [.prepare_haf_image, script]
+    - |
+      source docker_image_name.env
+      "$CI_PROJECT_DIR/scripts/ci-helpers/add_image_names.sh" "${HAF_INSTANCE}" "${NAMED_REPOSITORY}"
   tags:
     - public-runner-docker
     - $RUNNER_TRUST
@@ -877,25 +888,6 @@ haf_image_build:
   tags:
     - bigjob
     - $RUNNER_TRUST
-  after_script:
-    - |
-      source docker_image_name.env
-      echo "Adding latest/stable/version tags for mainnet image..."
-      # Pull image to local daemon (may not be loaded when using cached builds)
-      # timeout prevents hangs when Docker daemon is overloaded
-      timeout 300 docker pull $HAF_INSTANCE || echo "Warning: docker pull failed or timed out"
-      docker images
-      if [[ "$CI_COMMIT_BRANCH" == "develop" ]]; then
-        docker tag $HAF_INSTANCE ${CI_REGISTRY_IMAGE}:latest
-        docker push ${CI_REGISTRY_IMAGE}:latest
-      elif [[ "$CI_COMMIT_BRANCH" == "master" ]]; then
-        docker tag $HAF_INSTANCE ${CI_REGISTRY_IMAGE}:stable
-        docker push ${CI_REGISTRY_IMAGE}:stable
-      fi
-      if [[ -n "$CI_COMMIT_TAG" && "$CI_COMMIT_REF_PROTECTED" == "true" ]]; then
-        docker tag $HAF_INSTANCE ${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}
-        docker push ${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}
-      fi
 
 haf_image_build_testnet:
   extends: .haf_image_build
@@ -906,26 +898,6 @@ haf_image_build_testnet:
   tags:
     - bigjob
     - $RUNNER_TRUST
-  after_script:
-    - |
-      source docker_image_name.env
-      echo "Adding latest/stable/version tags for testnet image..."
-      # Pull image to local daemon (may not be loaded when using cached builds)
-      # timeout prevents hangs when Docker daemon is overloaded
-      timeout 300 docker pull $HAF_INSTANCE || echo "Warning: docker pull failed or timed out"
-      docker images
-      IMAGE_NAME_PREFIX="${CI_REGISTRY_IMAGE}/testnet:"
-      if [[ "$CI_COMMIT_BRANCH" == "develop" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}latest
-        docker push ${IMAGE_NAME_PREFIX}latest
-      elif [[ "$CI_COMMIT_BRANCH" == "master" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}stable
-        docker push ${IMAGE_NAME_PREFIX}stable
-      fi
-      if [[ -n "$CI_COMMIT_TAG" && "$CI_COMMIT_REF_PROTECTED" == "true" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
-        docker push ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
-      fi
 
 haf_image_build_mirrornet:
   extends: .haf_image_build
@@ -936,27 +908,6 @@ haf_image_build_mirrornet:
   tags:
     - bigjob
     - $RUNNER_TRUST
-  # Tag mirrornet images for Denser's CI and external publishing
-  after_script:
-    - |
-      source docker_image_name.env
-      echo "Adding latest/stable/version tags for mirrornet image..."
-      # Pull image to local daemon (may not be loaded when using cached builds)
-      # timeout prevents hangs when Docker daemon is overloaded
-      timeout 300 docker pull $HAF_INSTANCE || echo "Warning: docker pull failed or timed out"
-      docker images
-      IMAGE_NAME_PREFIX="${CI_REGISTRY_IMAGE}/mirrornet:"
-      if [[ "$CI_COMMIT_BRANCH" == "develop" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}latest
-        docker push ${IMAGE_NAME_PREFIX}latest
-      elif [[ "$CI_COMMIT_BRANCH" == "master" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}stable
-        docker push ${IMAGE_NAME_PREFIX}stable
-      fi
-      if [[ -n "$CI_COMMIT_TAG" && "$CI_COMMIT_REF_PROTECTED" == "true" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
-        docker push ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
-      fi
 
 # The previous PostgreSQL major, published under hive/haf/pg17 (and mirrored to
 # registry.hive.blog/haf/pg17) for nodes that want to stay on 17 for a while.
@@ -972,25 +923,6 @@ haf_image_build_pg17:
   tags:
     - bigjob
     - $RUNNER_TRUST
-  # Add latest/stable/version aliases like the testnet/mirrornet variants do --
-  # without this the pg17 image is only reachable by commit sha.
-  after_script:
-    - |
-      source docker_image_name.env
-      echo "Adding latest/stable/version tags for pg17 image..."
-      timeout 300 docker pull $HAF_INSTANCE || echo "Warning: docker pull failed or timed out"
-      IMAGE_NAME_PREFIX="${CI_REGISTRY_IMAGE}/pg17:"
-      if [[ "$CI_COMMIT_BRANCH" == "develop" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}latest
-        docker push ${IMAGE_NAME_PREFIX}latest
-      elif [[ "$CI_COMMIT_BRANCH" == "master" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}stable
-        docker push ${IMAGE_NAME_PREFIX}stable
-      fi
-      if [[ -n "$CI_COMMIT_TAG" && "$CI_COMMIT_REF_PROTECTED" == "true" ]]; then
-        docker tag $HAF_INSTANCE ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
-        docker push ${IMAGE_NAME_PREFIX}${CI_COMMIT_TAG}
-      fi
 
 # Named tags survive the registry cleanup policy that expires commit tags, so
 # consumers (and QUICK_TEST_HAF_IMAGE) can always resolve HAF develop. Needs only
