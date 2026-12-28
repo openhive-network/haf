@@ -160,6 +160,9 @@ if [[ -z "$head_block" ]]; then
 fi
 echo "Fixture started: haf_block_log head block ${head_block}"
 
-docker buildx imagetools create --tag "$FULL_TAG" "$SHORT_TAG"
+if ! "$SCRIPTPATH/copy_image_name.sh" "$SHORT_TAG" "$FULL_TAG"; then
+  echo "ERROR: ${FULL_TAG} was not added as a verified copy of ${SHORT_TAG}. If it is in the registry, remove it: its presence makes later runs skip the build"
+  exit 1
+fi
 
 report_fixture "$FULL_TAG"

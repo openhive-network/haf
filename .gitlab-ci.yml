@@ -937,11 +937,8 @@ publish_haf_develop_tag:
     - if: $CI_COMMIT_BRANCH == "develop"
   script:
     - !reference [.script_registry_login_gitlab, script]
-    # imagetools copies the manifest as is, so :develop keeps the build image's digest
     - |
-      echo "Tagging ${HAF_IMAGE_NAME} as ${CI_REGISTRY_IMAGE}:develop"
-      docker buildx imagetools create --tag "${CI_REGISTRY_IMAGE}:develop" "${HAF_IMAGE_NAME}"
-      docker buildx imagetools inspect "${CI_REGISTRY_IMAGE}:develop"
+      "$CI_PROJECT_DIR/scripts/ci-helpers/copy_image_name.sh" "${HAF_IMAGE_NAME}" "${CI_REGISTRY_IMAGE}:develop"
   tags:
     - public-runner-docker
     - $RUNNER_TRUST
