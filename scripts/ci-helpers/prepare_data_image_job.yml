@@ -18,9 +18,13 @@
 # =============================================================================
 
 include:
-  # All templates from common-ci-configuration
+  # All templates from common-ci-configuration.
+  # .prepare_haf_data_5m calls build_data.sh and cache-manager.sh from COMMON_CI_REF and
+  # shares exit codes and locking with them, so move this ref together with both
+  # COMMON_CI_REF values in .gitlab-ci.yml (prepare_haf_data, prepare_haf_data_pg17), to
+  # the same commit; the fixes it must include are listed there.
 - project: 'hive/common-ci-configuration'
-  ref: 8479e49224f6cd9ed64163fd0453350e98cd311e
+  ref: 37d2cddcb3dddfb2566cd4921448fa7daf5d05f1
   file:
   - '/templates/base.gitlab-ci.yml'
   - '/templates/docker_image_jobs.gitlab-ci.yml'
