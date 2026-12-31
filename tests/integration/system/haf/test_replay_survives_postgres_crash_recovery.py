@@ -331,11 +331,12 @@ def pause_crash_recovery(data_dir: Path) -> int:
         for pid in children.read_text().split():
             try:
                 command = Path(f"/proc/{pid}/cmdline").read_bytes()
-            except FileNotFoundError:
+                if command.startswith(b"postgres: startup"):
+                    os.kill(int(pid), signal.SIGSTOP)
+                    return int(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                # the child exited before the open, or between it and the read or the signal
                 continue
-            if command.startswith(b"postgres: startup"):
-                os.kill(int(pid), signal.SIGSTOP)
-                return int(pid)
         time.sleep(0.002)
     raise AssertionError("the crash recovery ended before the test could pause it")
 
