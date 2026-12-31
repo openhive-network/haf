@@ -53,10 +53,14 @@ export CTEST_NUMBER_OF_JOBS="${CTEST_NUMBER_OF_JOBS:-4}"
 pushd "${HAF_BUILD_DIR}"
 
 # Run functional tests (SQL-based, don't need compiled binaries)
-# The update script generator is created by cmake configure (not ninja build)
+# test_update_script and the update tests run the update script generator installed in the image, so they update to the
+# image's version of the extension, which differs from the checkout's HEAD when the image is reused from an earlier commit
 ctest --parallel "${CTEST_NUMBER_OF_JOBS}" --output-on-failure -R test.functional.hive_fork_manager*
 ctest --parallel "${CTEST_NUMBER_OF_JOBS}" --output-on-failure -R test_update_script
 # Run update tests only on protected branches (they double test time but catch upgrade issues)
+# Tag pipelines have no CI_COMMIT_BRANCH, so they skip them: they would delay publishing a release by about 45 minutes to
+# repeat what develop already ran on the same commit. Tags still run test_update_script. A tag on a commit develop never
+# ran gets the update tests only afterwards, in master's pipeline.
 if [[ "${CI_COMMIT_BRANCH:-}" == "develop" || "${CI_COMMIT_BRANCH:-}" == "master" ]]; then
   ctest --parallel "${CTEST_NUMBER_OF_JOBS}" --output-on-failure -R test.functional.update.hive_fork_manager*
 fi
