@@ -8,6 +8,11 @@ script_to_execute_after_testfun="$5"
 
 . ./tools/common.sh
 
+if [ -n "${script_to_execute_after_testfun}" ] && [ ! -x "${script_to_execute_after_testfun}" ]; then
+  echo "FAILED: the update script generator ${script_to_execute_after_testfun} is missing or not executable, is hive_fork_manager installed?"
+  exit 1
+fi
+
 # The update holds a lock on each object of the extension until it commits, so several tests updating at once (ctest
 # runs them in parallel) can exhaust the server's shared lock table. Updates hold this file shared; one that ran out
 # of the lock table runs again holding it exclusively, alone.

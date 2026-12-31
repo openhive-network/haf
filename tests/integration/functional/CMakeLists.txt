@@ -12,7 +12,9 @@ MACRO(  ADD_SQL_FUNCTIONAL_TEST sql_test_path )
     SET( update_test_target test.functional.update.${tests_folder}.${test_name} )
     SET( sources_under_tests_path ${CMAKE_SOURCE_DIR}/src/${tests_folder} )
     SET( setup_scripts_dir_path ${PROJECT_SOURCE_DIR}/scripts/ )
-    SET( update_script_file_path ${CMAKE_BINARY_DIR}/extensions/hive_fork_manager/hive_fork_manager_update_script_generator.sh )
+    # The installed generator, not the one this configure writes to CMAKE_BINARY_DIR: that one updates to the checkout's
+    # HEAD, while a HAF image reused from an earlier commit holds only the extension scripts of that commit.
+    SET( update_script_file_path ${POSTGRES_SHAREDIR}/extension/hive_fork_manager_update_script_generator.sh )
     ADD_TEST( NAME ${test_target}
             COMMAND tools/test.sh ${sources_under_tests_path} ${tests_folder}/${sql_test_path} ${setup_scripts_dir_path} ${POSTGRES_PORT}
             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/integration/functional
